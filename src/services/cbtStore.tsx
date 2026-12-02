@@ -1,0 +1,1075 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocsFromServer,
+  onSnapshot,
+  setDoc,
+  writeBatch,
+  type Firestore,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import type {
+  ClassRoom,
+  DatabaseStatusInfo,
+  ExamSchedule,
+  ExamSession,
+  FirebaseConfig,
+  GoogleSheetsConfig,
+  QuestionBank,
+  StudentParticipant,
+  Subject,
+  SurveillanceMedia,
+  UserAccount,
+  WebRtcSignal,
+} from '../types';
+import {
+  DEFAULT_FIREBASE_CONFIG,
+  getStoredFirebaseConfig,
+  initFirebaseClients,
+  isLocalForced,
+  resetStoredFirebaseConfig,
+  saveStoredFirebaseConfig,
+  setLocalForced,
+} from './firebaseConfig';
+import {
+  DEFAULT_SHEETS_CONFIG,
+  SEED_BANKS,
+  SEED_CLASSES,
+  SEED_SCHEDULES,
+  SEED_STUDENTS,
+  SEED_SUBJECTS,
+  SEED_USERS,
+} from './seedData';
+import { deleteSurveillanceStorageFile, SEVEN_DAYS_MS } from './surveillanceService';
+import {
+  normalizeBank,
+  normalizeClass,
+  normalizeSchedule,
+  normalizeSession,
+  normalizeStudent,
+  normalizeSubject,
+  normalizeUser,
+} from '../utils/firestoreNormalizers';
+
+const LOCAL_STORE_KEY = 'cbt_nh_local_db_v1';
+const BROADCAST_CHANNEL_NAME = 'cbt_nh_realtime_sync';
+
+interface LocalSnapshot {
+  users: UserAccount[];
+  subjects: Subject[];
+  classes: ClassRoom[];
+  students: StudentParticipant[];
+  banks: QuestionBank[];
+  schedules: ExamSchedule[];
+  sessions: ExamSession[];
+  surveillance: SurveillanceMedia[];
+  webrtcSignals: WebRtcSignal[];
+  sheetsConfig: GoogleSheetsConfig;
+  syncVersion: number;
+}
+
+function getInitialLocalSnapshot(): LocalSnapshot {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LocalSnapshot>;
+      if (Array.isArray(parsed.users) && parsed.users.length > 0) {
+        return {
+          users: parsed.users,
+          subjects: parsed.subjects ?? SEED_SUBJECTS,
+          classes: parsed.classes ?? SEED_CLASSES,
+          students: parsed.students ?? SEED_STUDENTS,
+          banks: parsed.banks ?? SEED_BANKS,
+          schedules: parsed.schedules ?? SEED_SCHEDULES,
+          sessions: parsed.sessions ?? [],
+          surveillance: parsed.surveillance ?? [],
+          webrtcSignals: parsed.webrtcSignals ?? [],
+          sheetsConfig: parsed.sheetsConfig ?? DEFAULT_SHEETS_CONFIG,
+          syncVersion: parsed.syncVersion ?? 1,
+        };
+      }
+    }
+  } catch {
+    // ignore corrupted local snapshot
+  }
+
+  const seeded: LocalSnapshot = {
+    users: SEED_USERS,
+    subjects: SEED_SUBJECTS,
+    classes: SEED_CLASSES,
+    students: SEED_STUDENTS,
+    banks: SEED_BANKS,
+    schedules: SEED_SCHEDULES,
+    sessions: [],
+    surveillance: [],
+    webrtcSignals: [],
+    sheetsConfig: DEFAULT_SHEETS_CONFIG,
+    syncVersion: 1,
+  };
+  try {
+    localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(seeded));
+  } catch {
+    // ignore quota error
+  }
+  return seeded;
+}
+
+function saveLocalSnapshot(snap: LocalSnapshot): void {
+  try {
+    localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(snap));
+  } catch {
+    // ignore quota error
+  }
+}
+
+interface CbtStoreValue {
+  loading: boolean;
+  dbStatus: DatabaseStatusInfo;
+  firebaseConfig: FirebaseConfig;
+  users: UserAccount[];
+  subjects: Subject[];
+  classes: ClassRoom[];
+  students: StudentParticipant[];
+  banks: QuestionBank[];
+  schedules: ExamSchedule[];
+  sessions: ExamSession[];
+  surveillance: SurveillanceMedia[];
+  webrtcSignals: WebRtcSignal[];
+  sheetsConfig: GoogleSheetsConfig;
+  refreshFromServer: () => Promise<void>;
+  testAndSaveFirebaseConfig: (cfg: FirebaseConfig) => Promise<{ ok: boolean; message: string }>;
+  forceLocalMode: (forced: boolean) => Promise<void>;
+  resetToDefaultFirebaseConfig: () => Promise<{ ok: boolean; message: string }>;
+  upsertUser: (user: UserAccount) => Promise<void>;
+  deleteUser: (id: string) => Promise<void>;
+  bulkImportUsers: (items: UserAccount[]) => Promise<void>;
+  upsertSubject: (subj: Subject) => Promise<void>;
+  deleteSubject: (id: string) => Promise<void>;
+  upsertClass: (cls: ClassRoom) => Promise<void>;
+  deleteClass: (id: string) => Promise<void>;
+  upsertStudent: (stu: StudentParticipant) => Promise<void>;
+  deleteStudent: (id: string) => Promise<void>;
+  bulkImportStudents: (items: StudentParticipant[]) => Promise<void>;
+  upsertBank: (bank: QuestionBank) => Promise<void>;
+  deleteBank: (id: string) => Promise<void>;
+  upsertSchedule: (schedule: ExamSchedule) => Promise<void>;
+  deleteSchedule: (id: string) => Promise<void>;
+  upsertSession: (session: ExamSession) => Promise<void>;
+  patchSession: (id: string, partial: Partial<ExamSession>) => Promise<void>;
+  deleteSession: (id: string) => Promise<void>;
+  addSurveillanceMedia: (item: SurveillanceMedia) => Promise<void>;
+  cleanupOldSurveillance: (maxAgeMs?: number) => Promise<number>;
+  upsertWebRtcSignal: (signal: WebRtcSignal) => Promise<void>;
+  deleteWebRtcSignal: (id: string) => Promise<void>;
+  saveSheetsConfig: (cfg: GoogleSheetsConfig) => Promise<void>;
+  syncResultsToGoogleSheets: (
+    targetSessions?: ExamSession[]
+  ) => Promise<{ ok: boolean; message: string }>;
+}
+
+const CbtStoreContext = createContext<CbtStoreValue | null>(null);
+
+const COLLECTIONS = {
+  users: 'cbt_users',
+  subjects: 'cbt_subjects',
+  classes: 'cbt_classes',
+  students: 'cbt_students',
+  banks: 'cbt_banks',
+  schedules: 'cbt_schedules',
+  sessions: 'cbt_sessions',
+  surveillance: 'cbt_surveillance',
+  webrtc: 'cbt_webrtc',
+  settings: 'cbt_settings',
+} as const;
+
+function stripUndefinedDeep<T>(val: T): T {
+  if (Array.isArray(val)) {
+    return val.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return val;
+}
+
+export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const initialLocal = useRef<LocalSnapshot>(getInitialLocalSnapshot());
+  const [loading, setLoading] = useState(true);
+  const [firebaseConfig, setFirebaseConfig] = useState<FirebaseConfig>(() => getStoredFirebaseConfig());
+  const [users, setUsers] = useState<UserAccount[]>(initialLocal.current.users);
+  const [subjects, setSubjects] = useState<Subject[]>(initialLocal.current.subjects);
+  const [classes, setClasses] = useState<ClassRoom[]>(initialLocal.current.classes);
+  const [students, setStudents] = useState<StudentParticipant[]>(initialLocal.current.students);
+  const [banks, setBanks] = useState<QuestionBank[]>(initialLocal.current.banks);
+  const [schedules, setSchedules] = useState<ExamSchedule[]>(initialLocal.current.schedules);
+  const [sessions, setSessions] = useState<ExamSession[]>(initialLocal.current.sessions);
+  const [surveillance, setSurveillance] = useState<SurveillanceMedia[]>(initialLocal.current.surveillance);
+  const [webrtcSignals, setWebrtcSignals] = useState<WebRtcSignal[]>(initialLocal.current.webrtcSignals);
+  const [sheetsConfig, setSheetsConfig] = useState<GoogleSheetsConfig>(initialLocal.current.sheetsConfig);
+  const [dbStatus, setDbStatus] = useState<DatabaseStatusInfo>({
+    mode: isLocalForced() ? 'local_forced' : 'firebase',
+    label: isLocalForced() ? 'Mode Lokal (Dipaksa)' : 'Menghubungkan Firebase Firestore...',
+    projectId: firebaseConfig.projectId,
+    lastCheckedAt: Date.now(),
+    syncVersion: initialLocal.current.syncVersion,
+  });
+
+  const firestoreRef = useRef<Firestore | null>(null);
+  const unsubsRef = useRef<Unsubscribe[]>([]);
+  const broadcastRef = useRef<BroadcastChannel | null>(null);
+  const pendingOpsRef = useRef<
+    Array<{ type: 'set' | 'merge' | 'delete'; colName: string; id: string; data?: unknown }>
+  >([]);
+
+  const PENDING_OPS_KEY = 'cbt_nh_pending_ops_v1';
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(PENDING_OPS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) pendingOpsRef.current = parsed;
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const savePendingOps = useCallback(() => {
+    try {
+      localStorage.setItem(PENDING_OPS_KEY, JSON.stringify(pendingOpsRef.current));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const stateRef = useRef<LocalSnapshot>(initialLocal.current);
+  const updateLocalSnapshotKey = useCallback(
+    <K extends keyof LocalSnapshot>(key: K, value: LocalSnapshot[K]) => {
+      const next: LocalSnapshot = {
+        ...stateRef.current,
+        [key]: value,
+        syncVersion: stateRef.current.syncVersion + 1,
+      };
+      stateRef.current = next;
+      saveLocalSnapshot(next);
+    },
+    []
+  );
+
+  useEffect(() => {
+    const snap: LocalSnapshot = {
+      users,
+      subjects,
+      classes,
+      students,
+      banks,
+      schedules,
+      sessions,
+      surveillance,
+      webrtcSignals,
+      sheetsConfig,
+      syncVersion: dbStatus.syncVersion,
+    };
+    stateRef.current = snap;
+    saveLocalSnapshot(snap);
+  }, [users, subjects, classes, students, banks, schedules, sessions, surveillance, webrtcSignals, sheetsConfig, dbStatus.syncVersion]);
+
+  const notifyBroadcast = useCallback(() => {
+    try {
+      broadcastRef.current?.postMessage({ type: 'SYNC_UPDATED', ts: Date.now() });
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const clearListeners = useCallback(() => {
+    unsubsRef.current.forEach((u) => {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    });
+    unsubsRef.current = [];
+  }, []);
+
+  const seedFirestoreIfEmpty = useCallback(async (db: Firestore) => {
+    const usersSnap = await getDocsFromServer(collection(db, COLLECTIONS.users));
+    if (!usersSnap.empty) return;
+
+    const batch = writeBatch(db);
+    for (const u of SEED_USERS) batch.set(doc(db, COLLECTIONS.users, u.id), stripUndefinedDeep(u));
+    for (const s of SEED_SUBJECTS) batch.set(doc(db, COLLECTIONS.subjects, s.id), stripUndefinedDeep(s));
+    for (const c of SEED_CLASSES) batch.set(doc(db, COLLECTIONS.classes, c.id), stripUndefinedDeep(c));
+    for (const st of SEED_STUDENTS) batch.set(doc(db, COLLECTIONS.students, st.id), stripUndefinedDeep(st));
+    for (const b of SEED_BANKS) batch.set(doc(db, COLLECTIONS.banks, b.id), stripUndefinedDeep(b));
+    for (const sch of SEED_SCHEDULES) batch.set(doc(db, COLLECTIONS.schedules, sch.id), stripUndefinedDeep(sch));
+    batch.set(doc(db, COLLECTIONS.settings, 'google_sheets'), stripUndefinedDeep(DEFAULT_SHEETS_CONFIG));
+    await batch.commit();
+  }, []);
+
+  const connectToDatabase = useCallback(
+    async (cfg: FirebaseConfig): Promise<{ ok: boolean; message: string }> => {
+      clearListeners();
+      if (isLocalForced()) {
+        firestoreRef.current = null;
+        const local = getInitialLocalSnapshot();
+        setUsers(local.users);
+        setSubjects(local.subjects);
+        setClasses(local.classes);
+        setStudents(local.students);
+        setBanks(local.banks);
+        setSchedules(local.schedules);
+        setSessions(local.sessions);
+        setSurveillance(local.surveillance);
+        setWebrtcSignals(local.webrtcSignals);
+        setSheetsConfig(local.sheetsConfig);
+        setDbStatus((prev) => ({
+          mode: 'local_forced',
+          label: 'Mode Lokal (Dipaksa)',
+          projectId: cfg.projectId,
+          lastCheckedAt: Date.now(),
+          syncVersion: prev.syncVersion + 1,
+        }));
+        setLoading(false);
+        return { ok: true, message: 'Berjalan dalam Mode Lokal (Dipaksa).' };
+      }
+
+      try {
+        const { db } = await initFirebaseClients(cfg);
+        // Perform live server check + seed if empty (with timeout guard)
+        const checkPromise = (async () => {
+          await seedFirestoreIfEmpty(db);
+          await getDocsFromServer(collection(db, COLLECTIONS.users));
+        })();
+
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Waktu koneksi Firestore habis (timeout 6 detik).')), 6000)
+        );
+        await Promise.race([checkPromise, timeoutPromise]);
+
+        firestoreRef.current = db;
+
+        const bumpVersion = () =>
+          setDbStatus((prev) => ({
+            ...prev,
+            mode: 'firebase',
+            label: 'Mode Online (Firebase Firestore)',
+            projectId: cfg.projectId,
+            lastCheckedAt: Date.now(),
+            syncVersion: prev.syncVersion + 1,
+            errorMessage: undefined,
+          }));
+
+        const unsubs: Unsubscribe[] = [
+          onSnapshot(collection(db, COLLECTIONS.users), (snap) => {
+            const list = snap.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id));
+            setUsers(list.length > 0 ? list : SEED_USERS);
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.subjects), (snap) => {
+            setSubjects(snap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)));
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.classes), (snap) => {
+            setClasses(snap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)));
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.students), (snap) => {
+            setStudents(snap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)));
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.banks), (snap) => {
+            setBanks(snap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)));
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.schedules), (snap) => {
+            setSchedules(snap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)));
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.sessions), (snap) => {
+            setSessions(snap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)));
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.surveillance), (snap) => {
+            setSurveillance(snap.docs.map((d) => d.data() as SurveillanceMedia));
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.webrtc), (snap) => {
+            setWebrtcSignals(snap.docs.map((d) => d.data() as WebRtcSignal));
+            bumpVersion();
+          }),
+          onSnapshot(collection(db, COLLECTIONS.settings), (snap) => {
+            const sheetsDoc = snap.docs.find((d) => d.id === 'google_sheets');
+            if (sheetsDoc) {
+              setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
+            }
+            bumpVersion();
+          }),
+        ];
+
+        unsubsRef.current = unsubs;
+        setDbStatus((prev) => ({
+          mode: 'firebase',
+          label: 'Mode Online (Firebase Firestore)',
+          projectId: cfg.projectId,
+          lastCheckedAt: Date.now(),
+          syncVersion: prev.syncVersion + 1,
+        }));
+        setLoading(false);
+        return { ok: true, message: `Terhubung ke Firebase Firestore (${cfg.projectId}).` };
+      } catch (err) {
+        firestoreRef.current = null;
+        const msg = err instanceof Error ? err.message : String(err);
+        const local = getInitialLocalSnapshot();
+        setUsers(local.users);
+        setSubjects(local.subjects);
+        setClasses(local.classes);
+        setStudents(local.students);
+        setBanks(local.banks);
+        setSchedules(local.schedules);
+        setSessions(local.sessions);
+        setSurveillance(local.surveillance);
+        setWebrtcSignals(local.webrtcSignals);
+        setSheetsConfig(local.sheetsConfig);
+        setDbStatus((prev) => ({
+          mode: 'local_fallback',
+          label: 'Mode Lokal (Fallback Otomatis)',
+          projectId: cfg.projectId,
+          lastCheckedAt: Date.now(),
+          syncVersion: prev.syncVersion + 1,
+          errorMessage: msg,
+        }));
+        setLoading(false);
+        return {
+          ok: false,
+          message: `Firestore tidak dapat diakses (${msg}). Menggunakan Mode Lokal otomatis.`,
+        };
+      }
+    },
+    [clearListeners, seedFirestoreIfEmpty]
+  );
+
+  const flushPendingOps = useCallback(async () => {
+    const db = firestoreRef.current;
+    if (!db || pendingOpsRef.current.length === 0) return;
+
+    const queue = [...pendingOpsRef.current];
+    const remaining: typeof queue = [];
+    for (let i = 0; i < queue.length; i++) {
+      const op = queue[i];
+      try {
+        if (op.type === 'delete') {
+          await deleteDoc(doc(db, op.colName, op.id));
+        } else if (op.type === 'merge') {
+          await setDoc(
+            doc(db, op.colName, op.id),
+            stripUndefinedDeep(op.data) as Record<string, unknown>,
+            { merge: true }
+          );
+        } else {
+          await setDoc(doc(db, op.colName, op.id), stripUndefinedDeep(op.data) as Record<string, unknown>);
+        }
+      } catch {
+        remaining.push(...queue.slice(i));
+        break;
+      }
+    }
+    pendingOpsRef.current = remaining;
+    savePendingOps();
+  }, [savePendingOps]);
+
+  const refreshFromServer = useCallback(async () => {
+    const db = firestoreRef.current;
+    if (!db) {
+      const fresh = getInitialLocalSnapshot();
+      setUsers(fresh.users);
+      setSubjects(fresh.subjects);
+      setClasses(fresh.classes);
+      setStudents(fresh.students);
+      setBanks(fresh.banks);
+      setSchedules(fresh.schedules);
+      setSessions(fresh.sessions);
+      setSurveillance(fresh.surveillance);
+      setWebrtcSignals(fresh.webrtcSignals);
+      setSheetsConfig(fresh.sheetsConfig);
+      setDbStatus((prev) => ({ ...prev, lastCheckedAt: Date.now(), syncVersion: prev.syncVersion + 1 }));
+      return;
+    }
+
+    await flushPendingOps();
+
+    const [uSnap, sSnap, cSnap, stSnap, bSnap, schSnap, sesSnap, surSnap, rtcSnap, setSnap] =
+      await Promise.all([
+        getDocsFromServer(collection(db, COLLECTIONS.users)),
+        getDocsFromServer(collection(db, COLLECTIONS.subjects)),
+        getDocsFromServer(collection(db, COLLECTIONS.classes)),
+        getDocsFromServer(collection(db, COLLECTIONS.students)),
+        getDocsFromServer(collection(db, COLLECTIONS.banks)),
+        getDocsFromServer(collection(db, COLLECTIONS.schedules)),
+        getDocsFromServer(collection(db, COLLECTIONS.sessions)),
+        getDocsFromServer(collection(db, COLLECTIONS.surveillance)),
+        getDocsFromServer(collection(db, COLLECTIONS.webrtc)),
+        getDocsFromServer(collection(db, COLLECTIONS.settings)),
+      ]);
+
+    if (!uSnap.empty) setUsers(uSnap.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id)));
+    setSubjects(sSnap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)));
+    setClasses(cSnap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)));
+    setStudents(stSnap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)));
+    setBanks(bSnap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)));
+    setSchedules(schSnap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)));
+    setSessions(sesSnap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)));
+    setSurveillance(surSnap.docs.map((d) => d.data() as SurveillanceMedia));
+    setWebrtcSignals(rtcSnap.docs.map((d) => d.data() as WebRtcSignal));
+    const sheetsDoc = setSnap.docs.find((d) => d.id === 'google_sheets');
+    if (sheetsDoc) {
+      setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
+    }
+    setDbStatus((prev) => ({ ...prev, lastCheckedAt: Date.now(), syncVersion: prev.syncVersion + 1 }));
+  }, [flushPendingOps]);
+
+  useEffect(() => {
+    void connectToDatabase(firebaseConfig).then((res) => {
+      if (res.ok) void flushPendingOps();
+    });
+
+    const applyLocalFromStorage = () => {
+      if (!firestoreRef.current) {
+        const fresh = getInitialLocalSnapshot();
+        setUsers(fresh.users);
+        setSubjects(fresh.subjects);
+        setClasses(fresh.classes);
+        setStudents(fresh.students);
+        setBanks(fresh.banks);
+        setSchedules(fresh.schedules);
+        setSessions(fresh.sessions);
+        setSurveillance(fresh.surveillance);
+        setWebrtcSignals(fresh.webrtcSignals);
+        setSheetsConfig(fresh.sheetsConfig);
+        setDbStatus((prev) => ({ ...prev, lastCheckedAt: Date.now(), syncVersion: prev.syncVersion + 1 }));
+      }
+    };
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      broadcastRef.current = bc;
+      bc.onmessage = applyLocalFromStorage;
+    }
+
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === LOCAL_STORE_KEY) applyLocalFromStorage();
+    };
+    const onOnline = () => {
+      if (firestoreRef.current) {
+        void refreshFromServer();
+      } else if (!isLocalForced()) {
+        void connectToDatabase(firebaseConfig).then((res) => {
+          if (res.ok) void flushPendingOps();
+        });
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        if (firestoreRef.current) {
+          void flushPendingOps();
+          void refreshFromServer();
+        } else {
+          applyLocalFromStorage();
+        }
+      }
+    };
+
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      clearListeners();
+      broadcastRef.current?.close();
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [clearListeners, connectToDatabase, firebaseConfig, flushPendingOps, refreshFromServer]);
+
+  const testAndSaveFirebaseConfig = useCallback(
+    async (cfg: FirebaseConfig) => {
+      setLocalForced(false);
+      saveStoredFirebaseConfig(cfg);
+      setFirebaseConfig(cfg);
+      return connectToDatabase(cfg);
+    },
+    [connectToDatabase]
+  );
+
+  const forceLocalMode = useCallback(
+    async (forced: boolean) => {
+      setLocalForced(forced);
+      await connectToDatabase(firebaseConfig);
+    },
+    [connectToDatabase, firebaseConfig]
+  );
+
+  const resetToDefaultFirebaseConfig = useCallback(async () => {
+    setLocalForced(false);
+    resetStoredFirebaseConfig();
+    setFirebaseConfig(DEFAULT_FIREBASE_CONFIG);
+    return connectToDatabase(DEFAULT_FIREBASE_CONFIG);
+  }, [connectToDatabase]);
+
+  const persistDoc = useCallback(
+    async (colName: string, id: string, data: unknown, merge = false) => {
+      notifyBroadcast();
+      const db = firestoreRef.current;
+      if (db) {
+        try {
+          if (merge) {
+            await setDoc(
+              doc(db, colName, id),
+              stripUndefinedDeep(data) as Record<string, unknown>,
+              { merge: true }
+            );
+          } else {
+            await setDoc(doc(db, colName, id), stripUndefinedDeep(data) as Record<string, unknown>);
+          }
+          setDbStatus((prev) => ({
+            ...prev,
+            lastCheckedAt: Date.now(),
+            syncVersion: prev.syncVersion + 1,
+          }));
+        } catch {
+          pendingOpsRef.current.push({
+            type: merge ? 'merge' : 'set',
+            colName,
+            id,
+            data: stripUndefinedDeep(data),
+          });
+          savePendingOps();
+        }
+      }
+    },
+    [notifyBroadcast, savePendingOps]
+  );
+
+  const removeDoc = useCallback(
+    async (colName: string, id: string) => {
+      notifyBroadcast();
+      const db = firestoreRef.current;
+      if (db) {
+        try {
+          await deleteDoc(doc(db, colName, id));
+          setDbStatus((prev) => ({
+            ...prev,
+            lastCheckedAt: Date.now(),
+            syncVersion: prev.syncVersion + 1,
+          }));
+        } catch {
+          pendingOpsRef.current.push({ type: 'delete', colName, id });
+          savePendingOps();
+        }
+      }
+    },
+    [notifyBroadcast, savePendingOps]
+  );
+
+  const upsertUser = useCallback(
+    async (user: UserAccount) => {
+      const next = (() => {
+        const prev = stateRef.current.users;
+        const idx = prev.findIndex((x) => x.id === user.id);
+        return idx >= 0 ? prev.map((x) => (x.id === user.id ? user : x)) : [...prev, user];
+      })();
+      updateLocalSnapshotKey('users', next);
+      setUsers(next);
+      await persistDoc(COLLECTIONS.users, user.id, user);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteUser = useCallback(
+    async (id: string) => {
+      const next = stateRef.current.users.filter((x) => x.id !== id);
+      updateLocalSnapshotKey('users', next);
+      setUsers(next);
+      await removeDoc(COLLECTIONS.users, id);
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const bulkImportUsers = useCallback(
+    async (items: UserAccount[]) => {
+      const map = new Map(stateRef.current.users.map((x) => [x.id, x]));
+      items.forEach((u) => map.set(u.id, u));
+      const next = Array.from(map.values());
+      updateLocalSnapshotKey('users', next);
+      setUsers(next);
+      notifyBroadcast();
+      const db = firestoreRef.current;
+      if (db) {
+        try {
+          const batch = writeBatch(db);
+          items.forEach((u) => batch.set(doc(db, COLLECTIONS.users, u.id), stripUndefinedDeep(u)));
+          await batch.commit();
+        } catch {
+          items.forEach((u) =>
+            pendingOpsRef.current.push({ type: 'set', colName: COLLECTIONS.users, id: u.id, data: u })
+          );
+          savePendingOps();
+        }
+      }
+    },
+    [notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
+  );
+
+  const upsertSubject = useCallback(
+    async (subj: Subject) => {
+      const prev = stateRef.current.subjects;
+      const idx = prev.findIndex((x) => x.id === subj.id);
+      const next = idx >= 0 ? prev.map((x) => (x.id === subj.id ? subj : x)) : [...prev, subj];
+      updateLocalSnapshotKey('subjects', next);
+      setSubjects(next);
+      await persistDoc(COLLECTIONS.subjects, subj.id, subj);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteSubject = useCallback(
+    async (id: string) => {
+      const next = stateRef.current.subjects.filter((x) => x.id !== id);
+      updateLocalSnapshotKey('subjects', next);
+      setSubjects(next);
+      await removeDoc(COLLECTIONS.subjects, id);
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const upsertClass = useCallback(
+    async (cls: ClassRoom) => {
+      const prev = stateRef.current.classes;
+      const idx = prev.findIndex((x) => x.id === cls.id);
+      const next = idx >= 0 ? prev.map((x) => (x.id === cls.id ? cls : x)) : [...prev, cls];
+      updateLocalSnapshotKey('classes', next);
+      setClasses(next);
+      await persistDoc(COLLECTIONS.classes, cls.id, cls);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteClass = useCallback(
+    async (id: string) => {
+      const next = stateRef.current.classes.filter((x) => x.id !== id);
+      updateLocalSnapshotKey('classes', next);
+      setClasses(next);
+      await removeDoc(COLLECTIONS.classes, id);
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const upsertStudent = useCallback(
+    async (stu: StudentParticipant) => {
+      const prev = stateRef.current.students;
+      const idx = prev.findIndex((x) => x.id === stu.id);
+      const next = idx >= 0 ? prev.map((x) => (x.id === stu.id ? stu : x)) : [...prev, stu];
+      updateLocalSnapshotKey('students', next);
+      setStudents(next);
+      await persistDoc(COLLECTIONS.students, stu.id, stu);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteStudent = useCallback(
+    async (id: string) => {
+      const next = stateRef.current.students.filter((x) => x.id !== id);
+      updateLocalSnapshotKey('students', next);
+      setStudents(next);
+      await removeDoc(COLLECTIONS.students, id);
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const bulkImportStudents = useCallback(
+    async (items: StudentParticipant[]) => {
+      const map = new Map(stateRef.current.students.map((x) => [x.id, x]));
+      items.forEach((s) => map.set(s.id, s));
+      const next = Array.from(map.values());
+      updateLocalSnapshotKey('students', next);
+      setStudents(next);
+      notifyBroadcast();
+      const db = firestoreRef.current;
+      if (db) {
+        try {
+          const batch = writeBatch(db);
+          items.forEach((s) => batch.set(doc(db, COLLECTIONS.students, s.id), stripUndefinedDeep(s)));
+          await batch.commit();
+        } catch {
+          items.forEach((s) =>
+            pendingOpsRef.current.push({ type: 'set', colName: COLLECTIONS.students, id: s.id, data: s })
+          );
+          savePendingOps();
+        }
+      }
+    },
+    [notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
+  );
+
+  const upsertBank = useCallback(
+    async (bank: QuestionBank) => {
+      const prev = stateRef.current.banks;
+      const idx = prev.findIndex((x) => x.id === bank.id);
+      const next = idx >= 0 ? prev.map((x) => (x.id === bank.id ? bank : x)) : [...prev, bank];
+      updateLocalSnapshotKey('banks', next);
+      setBanks(next);
+      await persistDoc(COLLECTIONS.banks, bank.id, bank);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteBank = useCallback(
+    async (id: string) => {
+      const next = stateRef.current.banks.filter((x) => x.id !== id);
+      updateLocalSnapshotKey('banks', next);
+      setBanks(next);
+      await removeDoc(COLLECTIONS.banks, id);
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const upsertSchedule = useCallback(
+    async (schedule: ExamSchedule) => {
+      const prev = stateRef.current.schedules;
+      const idx = prev.findIndex((x) => x.id === schedule.id);
+      const next =
+        idx >= 0 ? prev.map((x) => (x.id === schedule.id ? schedule : x)) : [...prev, schedule];
+      updateLocalSnapshotKey('schedules', next);
+      setSchedules(next);
+      await persistDoc(COLLECTIONS.schedules, schedule.id, schedule);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteSchedule = useCallback(
+    async (id: string) => {
+      const next = stateRef.current.schedules.filter((x) => x.id !== id);
+      updateLocalSnapshotKey('schedules', next);
+      setSchedules(next);
+      await removeDoc(COLLECTIONS.schedules, id);
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const upsertSession = useCallback(
+    async (session: ExamSession) => {
+      const prev = stateRef.current.sessions;
+      const idx = prev.findIndex((x) => x.id === session.id);
+      const next =
+        idx >= 0 ? prev.map((x) => (x.id === session.id ? session : x)) : [...prev, session];
+      updateLocalSnapshotKey('sessions', next);
+      setSessions(next);
+      await persistDoc(COLLECTIONS.sessions, session.id, session);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const patchSession = useCallback(
+    async (id: string, partial: Partial<ExamSession>) => {
+      const prev = stateRef.current.sessions;
+      const next = prev.map((x) => (x.id === id ? { ...x, ...partial } : x));
+      updateLocalSnapshotKey('sessions', next);
+      setSessions(next);
+      await persistDoc(COLLECTIONS.sessions, id, { id, ...partial }, true);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteSession = useCallback(
+    async (id: string) => {
+      const next = stateRef.current.sessions.filter((x) => x.id !== id);
+      updateLocalSnapshotKey('sessions', next);
+      setSessions(next);
+      await removeDoc(COLLECTIONS.sessions, id);
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const addSurveillanceMedia = useCallback(
+    async (item: SurveillanceMedia) => {
+      const next = [item, ...stateRef.current.surveillance];
+      updateLocalSnapshotKey('surveillance', next);
+      setSurveillance(next);
+      await persistDoc(COLLECTIONS.surveillance, item.id, item);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const cleanupOldSurveillance = useCallback(
+    async (maxAgeMs = SEVEN_DAYS_MS): Promise<number> => {
+      const cutoff = Date.now() - maxAgeMs;
+      const toDelete = stateRef.current.surveillance.filter((m) =>
+        maxAgeMs === 0 ? true : m.createdAt < cutoff
+      );
+      if (toDelete.length === 0) return 0;
+
+      const deleteIds = new Set(toDelete.map((d) => d.id));
+      const next = stateRef.current.surveillance.filter((m) => !deleteIds.has(m.id));
+      updateLocalSnapshotKey('surveillance', next);
+      setSurveillance(next);
+
+      for (const item of toDelete) {
+        await deleteSurveillanceStorageFile(item.storagePath);
+        await removeDoc(COLLECTIONS.surveillance, item.id);
+      }
+
+      return toDelete.length;
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const upsertWebRtcSignal = useCallback(
+    async (signal: WebRtcSignal) => {
+      const prev = stateRef.current.webrtcSignals;
+      const idx = prev.findIndex((x) => x.id === signal.id);
+      const next =
+        idx >= 0 ? prev.map((x) => (x.id === signal.id ? signal : x)) : [...prev, signal];
+      updateLocalSnapshotKey('webrtcSignals', next);
+      setWebrtcSignals(next);
+      await persistDoc(COLLECTIONS.webrtc, signal.id, signal);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteWebRtcSignal = useCallback(
+    async (id: string) => {
+      const next = stateRef.current.webrtcSignals.filter((x) => x.id !== id);
+      updateLocalSnapshotKey('webrtcSignals', next);
+      setWebrtcSignals(next);
+      await removeDoc(COLLECTIONS.webrtc, id);
+    },
+    [removeDoc, updateLocalSnapshotKey]
+  );
+
+  const saveSheetsConfig = useCallback(
+    async (cfg: GoogleSheetsConfig) => {
+      updateLocalSnapshotKey('sheetsConfig', cfg);
+      setSheetsConfig(cfg);
+      await persistDoc(COLLECTIONS.settings, 'google_sheets', cfg);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
+  const syncResultsToGoogleSheets = useCallback(
+    async (targetSessions?: ExamSession[]): Promise<{ ok: boolean; message: string }> => {
+      const cfg = stateRef.current.sheetsConfig;
+      if (!cfg.webhookUrl.trim()) {
+        return { ok: false, message: 'URL Google Apps Script belum diatur.' };
+      }
+
+      const rows = (targetSessions ?? stateRef.current.sessions.filter((s) => s.status === 'Selesai')).map(
+        (s) => ({
+          noPeserta: s.noPeserta,
+          namaSiswa: s.namaSiswa,
+          kelas: s.kelasNama,
+          mapel: s.mapelNama,
+          ujian: s.scheduleJudul,
+          nilaiAkhir: s.nilaiAkhir,
+          pelanggaranTab: s.tabViolations,
+          waktuSelesai: s.finishedAt ? new Date(s.finishedAt).toISOString() : '',
+        })
+      );
+
+      try {
+        await fetch(cfg.webhookUrl.trim(), {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            school: 'MA Nurul Hijrah',
+            syncedAt: new Date().toISOString(),
+            rows,
+          }),
+        });
+        const updated: GoogleSheetsConfig = {
+          ...cfg,
+          lastSyncAt: Date.now(),
+          lastSyncStatus: `Berhasil mengirim ${rows.length} data nilai`,
+        };
+        await saveSheetsConfig(updated);
+        return { ok: true, message: `Berhasil mengirim ${rows.length} data nilai ke Google Sheets.` };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const updated: GoogleSheetsConfig = {
+          ...cfg,
+          lastSyncAt: Date.now(),
+          lastSyncStatus: `Gagal: ${msg}`,
+        };
+        await saveSheetsConfig(updated);
+        return { ok: false, message: `Gagal sinkronisasi: ${msg}` };
+      }
+    },
+    [saveSheetsConfig]
+  );
+
+  return (
+    <CbtStoreContext.Provider
+      value={{
+        loading,
+        dbStatus,
+        firebaseConfig,
+        users,
+        subjects,
+        classes,
+        students,
+        banks,
+        schedules,
+        sessions,
+        surveillance,
+        webrtcSignals,
+        sheetsConfig,
+        refreshFromServer,
+        testAndSaveFirebaseConfig,
+        forceLocalMode,
+        resetToDefaultFirebaseConfig,
+        upsertUser,
+        deleteUser,
+        bulkImportUsers,
+        upsertSubject,
+        deleteSubject,
+        upsertClass,
+        deleteClass,
+        upsertStudent,
+        deleteStudent,
+        bulkImportStudents,
+        upsertBank,
+        deleteBank,
+        upsertSchedule,
+        deleteSchedule,
+        upsertSession,
+        patchSession,
+        deleteSession,
+        addSurveillanceMedia,
+        cleanupOldSurveillance,
+        upsertWebRtcSignal,
+        deleteWebRtcSignal,
+        saveSheetsConfig,
+        syncResultsToGoogleSheets,
+      }}
+    >
+      {children}
+    </CbtStoreContext.Provider>
+  );
+};
+
+export function useCbtStore(): CbtStoreValue {
+  const ctx = useContext(CbtStoreContext);
+  if (!ctx) throw new Error('useCbtStore must be used inside CbtStoreProvider');
+  return ctx;
+}

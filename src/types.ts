@@ -1,0 +1,214 @@
+export type Role = 'super_admin' | 'operator' | 'guru';
+
+export interface UserAccount {
+  id: string;
+  nama: string;
+  username: string;
+  password: string;
+  role: Role;
+  mapelAmpuan?: string;
+  aktif: boolean;
+  createdAt: number;
+}
+
+export interface Subject {
+  id: string;
+  kode: string;
+  nama: string;
+  kkm: number;
+  deskripsi?: string;
+}
+
+export interface ClassRoom {
+  id: string;
+  nama: string;
+  tingkat: 'X' | 'XI' | 'XII';
+  jurusan?: string;
+}
+
+export interface StudentParticipant {
+  id: string;
+  nama: string;
+  noPeserta: string;
+  kelasId: string;
+  kelasNama: string;
+  jenisKelamin?: 'L' | 'P';
+  aktif: boolean;
+}
+
+export type QuestionType =
+  | 'PG'
+  | 'PG_KOMPLEKS'
+  | 'BENAR_SALAH'
+  | 'MENJODOHKAN'
+  | 'ISIAN'
+  | 'URAIAN';
+
+export type OptionLetter = 'A' | 'B' | 'C' | 'D' | 'E';
+
+export interface MatchingPair {
+  id: string;
+  kiri: string;
+  kanan: string;
+}
+
+export interface QuestionItem {
+  id: string;
+  tipe: QuestionType;
+  pertanyaan: string;
+  gambarUrl?: string;
+  opsi?: Partial<Record<OptionLetter, string>>;
+  kunciPG?: OptionLetter;
+  kunciKompleks?: OptionLetter[];
+  kunciBenarSalah?: 'BENAR' | 'SALAH';
+  pasangan?: MatchingPair[];
+  kunciIsian?: string[];
+  rubrikUraian?: string;
+  bobot: number;
+  pembahasan?: string;
+}
+
+export interface QuestionBank {
+  id: string;
+  judul: string;
+  mapelId: string;
+  mapelNama: string;
+  tingkat: 'X' | 'XI' | 'XII' | 'Semua';
+  guruId: string;
+  guruNama: string;
+  questions: QuestionItem[];
+  updatedAt: number;
+}
+
+export type CameraMode = 'off' | 'snapshot' | 'webrtc_live' | 'record_360p';
+
+export type ExamStatus = 'Draft' | 'Aktif' | 'Dihentikan' | 'Selesai';
+
+export interface ExamSchedule {
+  id: string;
+  judul: string;
+  mapelId: string;
+  mapelNama: string;
+  kelasIds: string[];
+  bankId: string;
+  bankJudul: string;
+  jumlahSoal: number;
+  durasiMenit: number;
+  acakSoal: boolean;
+  acakOpsi: boolean;
+  batasPelanggaranTab: number;
+  modeKamera: CameraMode;
+  sesi: string;
+  token: string;
+  status: ExamStatus;
+  kkm: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface StudentAnswerValue {
+  pg?: OptionLetter;
+  kompleks?: OptionLetter[];
+  benarSalah?: 'BENAR' | 'SALAH';
+  menjodohkan?: Record<string, string>;
+  isian?: string;
+  uraian?: string;
+  ragu?: boolean;
+}
+
+export interface ViolationLog {
+  timestamp: number;
+  reason: string;
+  snapshotUrl?: string;
+}
+
+export interface ExamSession {
+  id: string;
+  scheduleId: string;
+  scheduleJudul: string;
+  mapelNama: string;
+  namaSiswa: string;
+  noPeserta: string;
+  kelasId: string;
+  kelasNama: string;
+  status: 'Mengerjakan' | 'Selesai' | 'Dikeluarkan';
+  startedAt: number;
+  extraMinutes: number;
+  finishedAt?: number;
+  currentQuestionIndex: number;
+  totalQuestions: number;
+  answeredCount: number;
+  questionOrder: string[];
+  optionOrders: Record<string, OptionLetter[]>;
+  answers: Record<string, StudentAnswerValue>;
+  tabViolations: number;
+  violationLogs: ViolationLog[];
+  skorOtomatis: number;
+  skorManual: Record<string, number>;
+  nilaiAkhir: number;
+  perluKoreksiEsai: boolean;
+  lastHeartbeat: number;
+  cameraActive: boolean;
+  lastSnapshotUrl?: string;
+  connectionState: 'online' | 'offline';
+}
+
+export interface SurveillanceMedia {
+  id: string;
+  sessionId: string;
+  scheduleId: string;
+  namaSiswa: string;
+  noPeserta: string;
+  kelasNama: string;
+  mediaType: 'snapshot' | 'video';
+  reason: string;
+  url: string;
+  storagePath?: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface WebRtcSignal {
+  id: string;
+  sessionId: string;
+  scheduleId: string;
+  offer?: { type: string; sdp: string };
+  answer?: { type: string; sdp: string };
+  studentCandidates: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }>;
+  proctorCandidates: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }>;
+  updatedAt: number;
+}
+
+export interface GoogleSheetsConfig {
+  webhookUrl: string;
+  autoSyncOnSubmit: boolean;
+  lastSyncAt?: number;
+  lastSyncStatus?: string;
+}
+
+export interface FirebaseConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+}
+
+export type ConnectionMode = 'firebase' | 'local_forced' | 'local_fallback';
+
+export interface DatabaseStatusInfo {
+  mode: ConnectionMode;
+  label: string;
+  projectId: string;
+  lastCheckedAt: number;
+  syncVersion: number;
+  errorMessage?: string;
+}
+
+export interface ParsedQuestionDraft {
+  tempId: string;
+  question: QuestionItem;
+  status: 'valid' | 'needs_key' | 'warning';
+  notes: string[];
+}

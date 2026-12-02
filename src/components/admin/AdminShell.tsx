@@ -11,6 +11,7 @@ import {
   Library,
   LogOut,
   Menu,
+  Radio,
   RefreshCw,
   Settings,
   Users,
@@ -20,6 +21,7 @@ import {
 import { SchoolLogo } from '../common/SchoolLogo';
 import { StatusBadge } from '../common/StatusBadge';
 import { useCbtStore } from '../../services/cbtStore';
+import { getTeacherSubjectLabel } from '../../utils/teacherScope';
 import type { UserAccount } from '../../types';
 
 export type AdminMenuId =
@@ -57,8 +59,11 @@ export const AdminShell: React.FC<AdminShellProps> = ({
   onLogout,
   children,
 }) => {
-  const { dbStatus, refreshFromServer } = useCbtStore();
+  const { dbStatus, globalBroadcast, subjects, refreshFromServer } = useCbtStore();
   const [mobileOpen, setMobileOpen] = React.useState(false);
+
+  const teacherSubjectLabel =
+    currentUser.role === 'guru' ? getTeacherSubjectLabel(currentUser, subjects) : '';
 
   const menuItems: { id: AdminMenuId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -84,7 +89,11 @@ export const AdminShell: React.FC<AdminShellProps> = ({
           { id: 'koneksi_db' as AdminMenuId, label: 'Koneksi Database', icon: Database },
         ]
       : []),
-    { id: 'akun_admin', label: 'Pengaturan Akun Admin', icon: Settings },
+    {
+      id: 'akun_admin',
+      label: currentUser.role === 'guru' ? 'Pengaturan Akun' : 'Pengaturan Akun Admin',
+      icon: Settings,
+    },
   ];
 
   const activeItem = menuItems.find((m) => m.id === activeMenu) ?? menuItems[0];
@@ -101,6 +110,15 @@ export const AdminShell: React.FC<AdminShellProps> = ({
             <div className="text-xs font-medium text-emerald-200 truncate">
               {ROLE_LABELS[currentUser.role]}
             </div>
+            {currentUser.role === 'guru' && (
+              <div
+                data-testid="sidebar-teacher-subject"
+                className="text-[11px] font-semibold text-emerald-100/95 truncate"
+                title={teacherSubjectLabel}
+              >
+                {teacherSubjectLabel}
+              </div>
+            )}
           </div>
         </div>
         <button
@@ -186,12 +204,29 @@ export const AdminShell: React.FC<AdminShellProps> = ({
             >
               <Menu className="h-5 w-5" />
             </button>
-            <h1 className="text-base sm:text-lg font-bold text-slate-900 truncate">
-              {activeItem.label}
-            </h1>
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 truncate">
+                {activeItem.label}
+              </h1>
+              {currentUser.role === 'guru' && (
+                <p className="text-xs font-medium text-emerald-800 truncate">
+                  Portal Mapel: {teacherSubjectLabel}
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            {globalBroadcast && (
+              <span
+                data-testid="admin-global-broadcast"
+                title={globalBroadcast.summary}
+                className="hidden md:inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-900 max-w-xs"
+              >
+                <Radio className="h-3 w-3 text-emerald-700 shrink-0 animate-pulse" aria-hidden="true" />
+                <span className="truncate">{globalBroadcast.summary}</span>
+              </span>
+            )}
             <StatusBadge
               tone={dbStatus.mode === 'firebase' ? 'green' : 'yellow'}
               label={

@@ -16,6 +16,8 @@ import type {
   ExamSchedule,
   ExamSession,
   FirebaseConfig,
+  GlobalSyncBroadcast,
+  GlobalSyncEventType,
   GoogleSheetsConfig,
   QuestionBank,
   StudentParticipant,
@@ -67,6 +69,7 @@ interface LocalSnapshot {
   surveillance: SurveillanceMedia[];
   webrtcSignals: WebRtcSignal[];
   sheetsConfig: GoogleSheetsConfig;
+  lastBroadcast?: GlobalSyncBroadcast | null;
   syncVersion: number;
 }
 
@@ -87,6 +90,7 @@ function getInitialLocalSnapshot(): LocalSnapshot {
           surveillance: parsed.surveillance ?? [],
           webrtcSignals: parsed.webrtcSignals ?? [],
           sheetsConfig: parsed.sheetsConfig ?? DEFAULT_SHEETS_CONFIG,
+          lastBroadcast: parsed.lastBroadcast ?? null,
           syncVersion: parsed.syncVersion ?? 1,
         };
       }
@@ -106,6 +110,7 @@ function getInitialLocalSnapshot(): LocalSnapshot {
     surveillance: [],
     webrtcSignals: [],
     sheetsConfig: DEFAULT_SHEETS_CONFIG,
+    lastBroadcast: null,
     syncVersion: 1,
   };
   try {
@@ -128,6 +133,7 @@ interface CbtStoreValue {
   loading: boolean;
   dbStatus: DatabaseStatusInfo;
   firebaseConfig: FirebaseConfig;
+  globalBroadcast: GlobalSyncBroadcast | null;
   users: UserAccount[];
   subjects: Subject[];
   classes: ClassRoom[];
@@ -139,6 +145,11 @@ interface CbtStoreValue {
   webrtcSignals: WebRtcSignal[];
   sheetsConfig: GoogleSheetsConfig;
   refreshFromServer: () => Promise<void>;
+  broadcastGlobalUpdate: (
+    eventType: GlobalSyncEventType,
+    summary: string,
+    actorName?: string
+  ) => Promise<void>;
   testAndSaveFirebaseConfig: (cfg: FirebaseConfig) => Promise<{ ok: boolean; message: string }>;
   forceLocalMode: (forced: boolean) => Promise<void>;
   resetToDefaultFirebaseConfig: () => Promise<{ ok: boolean; message: string }>;
@@ -214,21 +225,29 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [surveillance, setSurveillance] = useState<SurveillanceMedia[]>(initialLocal.current.surveillance);
   const [webrtcSignals, setWebrtcSignals] = useState<WebRtcSignal[]>(initialLocal.current.webrtcSignals);
   const [sheetsConfig, setSheetsConfig] = useState<GoogleSheetsConfig>(initialLocal.current.sheetsConfig);
+  const [globalBroadcast, setGlobalBroadcast] = useState<GlobalSyncBroadcast | null>(
+    initialLocal.current.lastBroadcast ?? null
+  );
   const [dbStatus, setDbStatus] = useState<DatabaseStatusInfo>({
     mode: isLocalForced() ? 'local_forced' : 'firebase',
     label: isLocalForced() ? 'Mode Lokal (Dipaksa)' : 'Menghubungkan Firebase Firestore...',
     projectId: firebaseConfig.projectId,
     lastCheckedAt: Date.now(),
     syncVersion: initialLocal.current.syncVersion,
+    lastBroadcast: initialLocal.current.lastBroadcast ?? null,
   });
 
   const firestoreRef = useRef<Firestore | null>(null);
   const unsubsRef = useRef<Unsubscribe[]>([]);
   const broadcastRef = useRef<BroadcastChannel | null>(null);
+  const lastSeenBroadcastRevRef = useRef<number>(
+    initialLocal.current.lastBroadcast?.revision ?? 0
+  );
   const pendingOpsRef = useRef<
     Array<{ type: 'set' | 'merge' | 'delete'; colName: string; id: string; data?: unknown }>
   >([]);
 
+  const GLOBAL_BROADCAST_DOC_ID = 'global_broadcast';
   const PENDING_OPS_KEY = 'cbt_nh_pending_ops_v1';
 
   useEffect(() => {
@@ -277,11 +296,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       surveillance,
       webrtcSignals,
       sheetsConfig,
+      lastBroadcast: globalBroadcast,
       syncVersion: dbStatus.syncVersion,
     };
     stateRef.current = snap;
     saveLocalSnapshot(snap);
-  }, [users, subjects, classes, students, banks, schedules, sessions, surveillance, webrtcSignals, sheetsConfig, dbStatus.syncVersion]);
+  }, [users, subjects, classes, students, banks, schedules, sessions, surveillance, webrtcSignals, sheetsConfig, globalBroadcast, dbStatus.syncVersion]);
 
   const notifyBroadcast = useCallback(() => {
     try {
@@ -415,6 +435,37 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
             bumpVersion();
           }),
+          // Centralized Firestore onSnapshot listener for instant cross-client global broadcasts
+          onSnapshot(doc(db, COLLECTIONS.settings, GLOBAL_BROADCAST_DOC_ID), (snap) => {
+            if (!snap.exists()) return;
+            const data = snap.data() as Partial<GlobalSyncBroadcast>;
+            const rev =
+              typeof data.revision === 'number' ? data.revision : Number(data.updatedAt ?? 0);
+            const broadcast: GlobalSyncBroadcast = {
+              id: GLOBAL_BROADCAST_DOC_ID,
+              revision: rev,
+              eventType: (data.eventType as GlobalSyncEventType) ?? 'manual_sync',
+              summary:
+                typeof data.summary === 'string' && data.summary.trim()
+                  ? data.summary
+                  : 'Pembaruan sistem real-time diterima',
+              updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Date.now(),
+              ...(typeof data.actorName === 'string' ? { actorName: data.actorName } : {}),
+            };
+            if (rev > 0 && rev !== lastSeenBroadcastRevRef.current) {
+              lastSeenBroadcastRevRef.current = rev;
+              setGlobalBroadcast(broadcast);
+              setDbStatus((prev) => ({
+                ...prev,
+                mode: 'firebase',
+                label: 'Mode Online (Firebase Firestore)',
+                lastCheckedAt: Date.now(),
+                syncVersion: prev.syncVersion + 1,
+                lastBroadcast: broadcast,
+              }));
+              notifyBroadcast();
+            }
+          }),
         ];
 
         unsubsRef.current = unsubs;
@@ -456,7 +507,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         };
       }
     },
-    [clearListeners, seedFirestoreIfEmpty]
+    [clearListeners, notifyBroadcast, seedFirestoreIfEmpty]
   );
 
   const flushPendingOps = useCallback(async () => {
@@ -535,6 +586,24 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (sheetsDoc) {
       setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
     }
+    const broadcastDoc = setSnap.docs.find((d) => d.id === GLOBAL_BROADCAST_DOC_ID);
+    if (broadcastDoc) {
+      const b = broadcastDoc.data() as Partial<GlobalSyncBroadcast>;
+      const rev = typeof b.revision === 'number' ? b.revision : Number(b.updatedAt ?? 0);
+      if (rev >= lastSeenBroadcastRevRef.current) {
+        lastSeenBroadcastRevRef.current = rev;
+        const parsed: GlobalSyncBroadcast = {
+          id: GLOBAL_BROADCAST_DOC_ID,
+          revision: rev,
+          eventType: (b.eventType as GlobalSyncEventType) ?? 'manual_sync',
+          summary: typeof b.summary === 'string' ? b.summary : 'Sinkronisasi server selesai',
+          updatedAt: typeof b.updatedAt === 'number' ? b.updatedAt : Date.now(),
+          ...(typeof b.actorName === 'string' ? { actorName: b.actorName } : {}),
+        };
+        setGlobalBroadcast(parsed);
+        setDbStatus((prev) => ({ ...prev, lastBroadcast: parsed }));
+      }
+    }
     setDbStatus((prev) => ({ ...prev, lastCheckedAt: Date.now(), syncVersion: prev.syncVersion + 1 }));
   }, [flushPendingOps]);
 
@@ -544,8 +613,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
 
     const applyLocalFromStorage = () => {
+      const fresh = getInitialLocalSnapshot();
+      if (fresh.lastBroadcast && fresh.lastBroadcast.revision > lastSeenBroadcastRevRef.current) {
+        lastSeenBroadcastRevRef.current = fresh.lastBroadcast.revision;
+        setGlobalBroadcast(fresh.lastBroadcast);
+      }
       if (!firestoreRef.current) {
-        const fresh = getInitialLocalSnapshot();
         setUsers(fresh.users);
         setSubjects(fresh.subjects);
         setClasses(fresh.classes);
@@ -556,7 +629,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setSurveillance(fresh.surveillance);
         setWebrtcSignals(fresh.webrtcSignals);
         setSheetsConfig(fresh.sheetsConfig);
-        setDbStatus((prev) => ({ ...prev, lastCheckedAt: Date.now(), syncVersion: prev.syncVersion + 1 }));
+        setDbStatus((prev) => ({
+          ...prev,
+          lastCheckedAt: Date.now(),
+          syncVersion: prev.syncVersion + 1,
+          lastBroadcast: fresh.lastBroadcast ?? prev.lastBroadcast,
+        }));
       }
     };
 
@@ -682,6 +760,32 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [notifyBroadcast, savePendingOps]
   );
 
+  const broadcastGlobalUpdate = useCallback(
+    async (eventType: GlobalSyncEventType, summary: string, actorName?: string) => {
+      const now = Date.now();
+      const revision = Math.max(now, lastSeenBroadcastRevRef.current + 1);
+      lastSeenBroadcastRevRef.current = revision;
+      const payload: GlobalSyncBroadcast = {
+        id: GLOBAL_BROADCAST_DOC_ID,
+        revision,
+        eventType,
+        summary,
+        updatedAt: now,
+        ...(actorName ? { actorName } : {}),
+      };
+      updateLocalSnapshotKey('lastBroadcast', payload);
+      setGlobalBroadcast(payload);
+      setDbStatus((prev) => ({
+        ...prev,
+        lastCheckedAt: now,
+        syncVersion: prev.syncVersion + 1,
+        lastBroadcast: payload,
+      }));
+      await persistDoc(COLLECTIONS.settings, GLOBAL_BROADCAST_DOC_ID, payload);
+    },
+    [persistDoc, updateLocalSnapshotKey]
+  );
+
   const upsertUser = useCallback(
     async (user: UserAccount) => {
       const next = (() => {
@@ -692,8 +796,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('users', next);
       setUsers(next);
       await persistDoc(COLLECTIONS.users, user.id, user);
+      void broadcastGlobalUpdate('user_update', `Data akun ${user.nama} diperbarui`);
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const deleteUser = useCallback(
@@ -702,8 +807,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('users', next);
       setUsers(next);
       await removeDoc(COLLECTIONS.users, id);
+      void broadcastGlobalUpdate('user_update', 'Akun pengguna dihapus');
     },
-    [removeDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
   );
 
   const bulkImportUsers = useCallback(
@@ -727,8 +833,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           savePendingOps();
         }
       }
+      void broadcastGlobalUpdate('user_update', `${items.length} akun guru/operator diimpor`);
     },
-    [notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
   );
 
   const upsertSubject = useCallback(
@@ -739,8 +846,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('subjects', next);
       setSubjects(next);
       await persistDoc(COLLECTIONS.subjects, subj.id, subj);
+      void broadcastGlobalUpdate('settings_update', `Mata pelajaran "${subj.nama}" diperbarui`);
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const deleteSubject = useCallback(
@@ -749,8 +857,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('subjects', next);
       setSubjects(next);
       await removeDoc(COLLECTIONS.subjects, id);
+      void broadcastGlobalUpdate('settings_update', 'Mata pelajaran dihapus');
     },
-    [removeDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
   );
 
   const upsertClass = useCallback(
@@ -761,8 +870,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('classes', next);
       setClasses(next);
       await persistDoc(COLLECTIONS.classes, cls.id, cls);
+      void broadcastGlobalUpdate('settings_update', `Data kelas "${cls.nama}" diperbarui`);
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const deleteClass = useCallback(
@@ -771,8 +881,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('classes', next);
       setClasses(next);
       await removeDoc(COLLECTIONS.classes, id);
+      void broadcastGlobalUpdate('settings_update', 'Data kelas dihapus');
     },
-    [removeDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
   );
 
   const upsertStudent = useCallback(
@@ -830,8 +941,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('banks', next);
       setBanks(next);
       await persistDoc(COLLECTIONS.banks, bank.id, bank);
+      void broadcastGlobalUpdate('bank_update', `Bank soal "${bank.judul}" diperbarui`);
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const deleteBank = useCallback(
@@ -840,8 +952,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('banks', next);
       setBanks(next);
       await removeDoc(COLLECTIONS.banks, id);
+      void broadcastGlobalUpdate('bank_update', 'Bank soal dihapus');
     },
-    [removeDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
   );
 
   const upsertSchedule = useCallback(
@@ -853,8 +966,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('schedules', next);
       setSchedules(next);
       await persistDoc(COLLECTIONS.schedules, schedule.id, schedule);
+      void broadcastGlobalUpdate(
+        'schedule_update',
+        `Jadwal "${schedule.judul}" (${schedule.mapelNama}) berstatus ${schedule.status}`
+      );
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const deleteSchedule = useCallback(
@@ -863,8 +980,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('schedules', next);
       setSchedules(next);
       await removeDoc(COLLECTIONS.schedules, id);
+      void broadcastGlobalUpdate('schedule_update', 'Jadwal ujian dihapus');
     },
-    [removeDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
   );
 
   const upsertSession = useCallback(
@@ -962,8 +1080,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('sheetsConfig', cfg);
       setSheetsConfig(cfg);
       await persistDoc(COLLECTIONS.settings, 'google_sheets', cfg);
+      void broadcastGlobalUpdate('settings_update', 'Pengaturan Google Sheets & sistem diperbarui');
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const syncResultsToGoogleSheets = useCallback(
@@ -1024,6 +1143,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         loading,
         dbStatus,
         firebaseConfig,
+        globalBroadcast,
         users,
         subjects,
         classes,
@@ -1035,6 +1155,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         webrtcSignals,
         sheetsConfig,
         refreshFromServer,
+        broadcastGlobalUpdate,
         testAndSaveFirebaseConfig,
         forceLocalMode,
         resetToDefaultFirebaseConfig,

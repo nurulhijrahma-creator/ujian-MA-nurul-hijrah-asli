@@ -1,7 +1,13 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Check, Copy, Play, Plus, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
-import type { CameraMode, ExamSchedule } from '../../types';
+import {
+  filterBanksForUser,
+  filterSchedulesForUser,
+  getTeacherSubjectLabel,
+  getTeacherSubjects,
+} from '../../utils/teacherScope';
+import type { CameraMode, ExamSchedule, UserAccount } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
 function randomToken(): string {
@@ -11,12 +17,30 @@ function randomToken(): string {
   return out;
 }
 
-export const ExamSchedulesView: React.FC = () => {
+interface ExamSchedulesViewProps {
+  currentUser: UserAccount;
+}
+
+export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUser }) => {
   const { subjects, classes, banks, schedules, upsertSchedule, deleteSchedule } = useCbtStore();
 
+  const isGuru = currentUser.role === 'guru';
+  const scopedSubjects = useMemo(
+    () => getTeacherSubjects(currentUser, subjects),
+    [currentUser, subjects]
+  );
+  const scopedBanks = useMemo(
+    () => filterBanksForUser(banks, currentUser, subjects),
+    [banks, currentUser, subjects]
+  );
+  const scopedSchedules = useMemo(
+    () => filterSchedulesForUser(schedules, currentUser, subjects),
+    [currentUser, schedules, subjects]
+  );
+
   const [judul, setJudul] = useState('');
-  const [mapelId, setMapelId] = useState(subjects[0]?.id ?? '');
-  const [bankId, setBankId] = useState(banks[0]?.id ?? '');
+  const [mapelId, setMapelId] = useState('');
+  const [bankId, setBankId] = useState('');
   const [selectedKelasIds, setSelectedKelasIds] = useState<string[]>(classes.map((c) => c.id));
   const [jumlahSoal, setJumlahSoal] = useState(20);
   const [durasiMenit, setDurasiMenit] = useState(60);
@@ -28,8 +52,19 @@ export const ExamSchedulesView: React.FC = () => {
   const [token, setToken] = useState(randomToken);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const activeSubject = subjects.find((s) => s.id === mapelId) ?? subjects[0];
-  const activeBank = banks.find((b) => b.id === bankId) ?? banks[0];
+  const activeSubject =
+    scopedSubjects.find((s) => s.id === mapelId) ?? scopedSubjects[0] ?? null;
+
+  const banksForSelectedSubject = useMemo(() => {
+    if (!activeSubject) return scopedBanks;
+    const matched = scopedBanks.filter((b) => b.mapelId === activeSubject.id);
+    return matched.length > 0 ? matched : scopedBanks;
+  }, [activeSubject, scopedBanks]);
+
+  const activeBank =
+    banksForSelectedSubject.find((b) => b.id === bankId) ??
+    banksForSelectedSubject[0] ??
+    null;
 
   const toggleClass = (id: string) => {
     setSelectedKelasIds((prev) =>
@@ -85,6 +120,16 @@ export const ExamSchedulesView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {isGuru && (
+        <div
+          data-testid="guru-scope-banner-jadwal"
+          className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-xs sm:text-sm text-emerald-950"
+        >
+          Menampilkan jadwal &amp; bank soal khusus mata pelajaran ampuan Anda:{' '}
+          <strong>{getTeacherSubjectLabel(currentUser, subjects)}</strong>
+        </div>
+      )}
+
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
         <h2 className="text-base font-bold text-slate-900">Buat Jadwal Ujian Baru</h2>
         <form onSubmit={handleCreate} className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
@@ -103,14 +148,21 @@ export const ExamSchedulesView: React.FC = () => {
             <label className="block text-xs font-semibold text-slate-700 mb-1">Mata Pelajaran</label>
             <select
               value={activeSubject?.id ?? ''}
-              onChange={(e) => setMapelId(e.target.value)}
+              onChange={(e) => {
+                setMapelId(e.target.value);
+                setBankId('');
+              }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             >
-              {subjects.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.nama} (KKM {s.kkm})
-                </option>
-              ))}
+              {scopedSubjects.length === 0 ? (
+                <option value="">Belum ada mapel</option>
+              ) : (
+                scopedSubjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.nama} (KKM {s.kkm})
+                  </option>
+                ))
+              )}
             </select>
           </div>
           <div>
@@ -120,11 +172,15 @@ export const ExamSchedulesView: React.FC = () => {
               onChange={(e) => setBankId(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             >
-              {banks.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.judul} ({b.questions.length} soal)
-                </option>
-              ))}
+              {banksForSelectedSubject.length === 0 ? (
+                <option value="">Belum ada bank soal</option>
+              ) : (
+                banksForSelectedSubject.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.judul} ({b.questions.length} soal)
+                  </option>
+                ))
+              )}
             </select>
           </div>
 
@@ -224,7 +280,8 @@ export const ExamSchedulesView: React.FC = () => {
             </div>
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#047857] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#065f46]"
+              disabled={!activeSubject || !activeBank}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#047857] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] disabled:bg-slate-300 disabled:cursor-not-allowed"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
               <span>Simpan Jadwal</span>
@@ -235,89 +292,97 @@ export const ExamSchedulesView: React.FC = () => {
 
       {/* Schedules List */}
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
-        <h2 className="text-base font-bold text-slate-900 mb-4">Kontrol Jadwal &amp; Token Ujian</h2>
-        <div className="space-y-3">
-          {schedules.map((sch) => (
-            <div
-              key={sch.id}
-              className="rounded-xl border border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-            >
-              <div className="space-y-1">
+        <h2 className="text-base font-bold text-slate-900 mb-4">
+          Kontrol Jadwal &amp; Token Ujian ({scopedSchedules.length})
+        </h2>
+        {scopedSchedules.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500">
+            Belum ada jadwal ujian untuk mata pelajaran ini.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {scopedSchedules.map((sch) => (
+              <div
+                key={sch.id}
+                className="rounded-xl border border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm sm:text-base font-bold text-slate-900">{sch.judul}</h3>
+                    <StatusBadge
+                      tone={
+                        sch.status === 'Aktif'
+                          ? 'green'
+                          : sch.status === 'Dihentikan'
+                            ? 'red'
+                            : sch.status === 'Selesai'
+                              ? 'blue'
+                              : 'yellow'
+                      }
+                      label={sch.status}
+                    />
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    {sch.mapelNama} · {sch.sesi} · {sch.jumlahSoal} Soal · {sch.durasiMenit} Menit ·
+                    Batas Tab: {sch.batasPelanggaranTab}x · Kamera:{' '}
+                    <strong>{sch.modeKamera}</strong>
+                  </p>
+                  <div className="flex items-center gap-2 pt-1">
+                    <span className="text-xs text-slate-500">Token Ujian:</span>
+                    <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 font-mono text-sm font-bold text-emerald-900 tracking-wider">
+                      {sch.token}
+                    </span>
+                  </div>
+                </div>
+
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm sm:text-base font-bold text-slate-900">{sch.judul}</h3>
-                  <StatusBadge
-                    tone={
-                      sch.status === 'Aktif'
-                        ? 'green'
-                        : sch.status === 'Dihentikan'
-                          ? 'red'
-                          : sch.status === 'Selesai'
-                            ? 'blue'
-                            : 'yellow'
-                    }
-                    label={sch.status}
-                  />
-                </div>
-                <p className="text-xs text-slate-600">
-                  {sch.mapelNama} · {sch.sesi} · {sch.jumlahSoal} Soal · {sch.durasiMenit} Menit ·
-                  Batas Tab: {sch.batasPelanggaranTab}x · Kamera:{' '}
-                  <strong>{sch.modeKamera}</strong>
-                </p>
-                <div className="flex items-center gap-2 pt-1">
-                  <span className="text-xs text-slate-500">Token Ujian:</span>
-                  <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 font-mono text-sm font-bold text-emerald-900 tracking-wider">
-                    {sch.token}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyToken(sch)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  {copiedId === sch.id ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedId === sch.id ? 'Disalin' : 'Salin Token'}</span>
-                </button>
-
-                {sch.status !== 'Aktif' ? (
                   <button
                     type="button"
-                    onClick={() => void setStatus(sch, 'Aktif')}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#047857] px-3 py-2 text-xs font-semibold text-white hover:bg-[#065f46]"
+                    onClick={() => void handleCopyToken(sch)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
-                    <Play className="h-3.5 w-3.5" /> Mulai / Aktifkan
+                    {copiedId === sch.id ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                    <span>{copiedId === sch.id ? 'Disalin' : 'Salin Token'}</span>
                   </button>
-                ) : (
+
+                  {sch.status !== 'Aktif' ? (
+                    <button
+                      type="button"
+                      onClick={() => void setStatus(sch, 'Aktif')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#047857] px-3 py-2 text-xs font-semibold text-white hover:bg-[#065f46]"
+                    >
+                      <Play className="h-3.5 w-3.5" /> Mulai / Aktifkan
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void setStatus(sch, 'Dihentikan')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-700"
+                    >
+                      <Square className="h-3.5 w-3.5" /> Hentikan Ujian
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    onClick={() => void setStatus(sch, 'Dihentikan')}
-                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-700"
+                    onClick={() => void resetToken(sch)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
-                    <Square className="h-3.5 w-3.5" /> Hentikan Ujian
+                    <RefreshCw className="h-3.5 w-3.5" /> Reset Token
                   </button>
-                )}
 
-                <button
-                  type="button"
-                  onClick={() => void resetToken(sch)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" /> Reset Token
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void deleteSchedule(sch.id)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100"
-                >
-                  <Trash2 className="h-3.5 w-3.5" /> Hapus
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => void deleteSchedule(sch.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Hapus
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );

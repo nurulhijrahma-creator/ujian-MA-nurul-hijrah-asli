@@ -7,6 +7,7 @@ export interface UserAccount {
   password: string;
   role: Role;
   mapelAmpuan?: string;
+  mapelIds?: string[];
   aktif: boolean;
   createdAt: number;
 }
@@ -197,6 +198,23 @@ export interface FirebaseConfig {
 
 export type ConnectionMode = 'firebase' | 'local_forced' | 'local_fallback';
 
+export type GlobalSyncEventType =
+  | 'schedule_update'
+  | 'settings_update'
+  | 'bank_update'
+  | 'user_update'
+  | 'session_control'
+  | 'manual_sync';
+
+export interface GlobalSyncBroadcast {
+  id: string;
+  revision: number;
+  eventType: GlobalSyncEventType;
+  summary: string;
+  updatedAt: number;
+  actorName?: string;
+}
+
 export interface DatabaseStatusInfo {
   mode: ConnectionMode;
   label: string;
@@ -204,6 +222,7 @@ export interface DatabaseStatusInfo {
   lastCheckedAt: number;
   syncVersion: number;
   errorMessage?: string;
+  lastBroadcast?: GlobalSyncBroadcast | null;
 }
 
 export interface ParsedQuestionDraft {

@@ -1,25 +1,45 @@
 import React, { useMemo, useState } from 'react';
 import { useCbtStore } from '../../services/cbtStore';
 import { analyzeExamItems } from '../../utils/scoring';
+import {
+  filterSchedulesForUser,
+  filterSessionsForUser,
+  getTeacherSubjectLabel,
+} from '../../utils/teacherScope';
+import type { UserAccount } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
-export const ScoreAnalysisView: React.FC = () => {
-  const { schedules, banks, sessions } = useCbtStore();
-  const [selectedScheduleId, setSelectedScheduleId] = useState(schedules[0]?.id ?? '');
+interface ScoreAnalysisViewProps {
+  currentUser: UserAccount;
+}
+
+export const ScoreAnalysisView: React.FC<ScoreAnalysisViewProps> = ({ currentUser }) => {
+  const { schedules, banks, sessions, subjects } = useCbtStore();
+  const isGuru = currentUser.role === 'guru';
+
+  const scopedSchedules = useMemo(
+    () => filterSchedulesForUser(schedules, currentUser, subjects),
+    [currentUser, schedules, subjects]
+  );
+  const scopedSessions = useMemo(
+    () => filterSessionsForUser(sessions, schedules, currentUser, subjects),
+    [currentUser, schedules, sessions, subjects]
+  );
+
+  const [selectedScheduleId, setSelectedScheduleId] = useState('');
 
   const activeSchedule =
-    schedules.find((s) => s.id === selectedScheduleId) ?? schedules[0] ?? null;
+    scopedSchedules.find((s) => s.id === selectedScheduleId) ?? scopedSchedules[0] ?? null;
   const bank = activeSchedule ? banks.find((b) => b.id === activeSchedule.bankId) : null;
 
-  const relatedSessions = useMemo(
-    () =>
-      sessions.filter(
-        (s) =>
-          (!activeSchedule || s.scheduleId === activeSchedule.id) &&
-          (s.status === 'Selesai' || s.status === 'Dikeluarkan')
-      ),
-    [activeSchedule, sessions]
-  );
+  const relatedSessions = useMemo(() => {
+    if (!activeSchedule) return [];
+    return scopedSessions.filter(
+      (s) =>
+        s.scheduleId === activeSchedule.id &&
+        (s.status === 'Selesai' || s.status === 'Dikeluarkan')
+    );
+  }, [activeSchedule, scopedSessions]);
 
   const summary = useMemo(() => {
     if (relatedSessions.length === 0) {
@@ -47,6 +67,16 @@ export const ScoreAnalysisView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {isGuru && (
+        <div
+          data-testid="guru-scope-banner-analisis"
+          className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-xs sm:text-sm text-emerald-950"
+        >
+          Analisis nilai &amp; butir soal khusus mata pelajaran ampuan Anda:{' '}
+          <strong>{getTeacherSubjectLabel(currentUser, subjects)}</strong>
+        </div>
+      )}
+
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-slate-900">Analisis Statistik &amp; Butir Soal</h2>
@@ -60,11 +90,15 @@ export const ScoreAnalysisView: React.FC = () => {
           onChange={(e) => setSelectedScheduleId(e.target.value)}
           className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
         >
-          {schedules.map((sch) => (
-            <option key={sch.id} value={sch.id}>
-              {sch.judul} ({sch.mapelNama})
-            </option>
-          ))}
+          {scopedSchedules.length === 0 ? (
+            <option value="">Belum ada jadwal ujian mapel Anda</option>
+          ) : (
+            scopedSchedules.map((sch) => (
+              <option key={sch.id} value={sch.id}>
+                {sch.judul} ({sch.mapelNama})
+              </option>
+            ))
+          )}
         </select>
       </section>
 
@@ -102,31 +136,39 @@ export const ScoreAnalysisView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {itemRows.map((row) => (
-                <tr key={row.questionId} className="hover:bg-slate-50">
-                  <td className="py-3 px-3 font-mono font-bold tabular-nums">{row.nomor}</td>
-                  <td className="py-3 px-3 max-w-md truncate text-slate-800">{row.pertanyaan}</td>
-                  <td className="py-3 px-3 text-xs font-semibold text-slate-600">{row.tipe}</td>
-                  <td className="py-3 px-3 tabular-nums text-slate-800">
-                    {row.correctCount} / {row.attempts}
-                  </td>
-                  <td className="py-3 px-3 font-mono font-semibold tabular-nums">
-                    {row.difficultyIndex.toFixed(2)}
-                  </td>
-                  <td className="py-3 px-3">
-                    <StatusBadge
-                      tone={
-                        row.kategori === 'Mudah'
-                          ? 'green'
-                          : row.kategori === 'Sedang'
-                            ? 'yellow'
-                            : 'red'
-                      }
-                      label={row.kategori}
-                    />
+              {itemRows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    Belum ada butir soal atau jadwal ujian yang dapat dianalisis.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                itemRows.map((row) => (
+                  <tr key={row.questionId} className="hover:bg-slate-50">
+                    <td className="py-3 px-3 font-mono font-bold tabular-nums">{row.nomor}</td>
+                    <td className="py-3 px-3 max-w-md truncate text-slate-800">{row.pertanyaan}</td>
+                    <td className="py-3 px-3 text-xs font-semibold text-slate-600">{row.tipe}</td>
+                    <td className="py-3 px-3 tabular-nums text-slate-800">
+                      {row.correctCount} / {row.attempts}
+                    </td>
+                    <td className="py-3 px-3 font-mono font-semibold tabular-nums">
+                      {row.difficultyIndex.toFixed(2)}
+                    </td>
+                    <td className="py-3 px-3">
+                      <StatusBadge
+                        tone={
+                          row.kategori === 'Mudah'
+                            ? 'green'
+                            : row.kategori === 'Sedang'
+                              ? 'yellow'
+                              : 'red'
+                        }
+                        label={row.kategori}
+                      />
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

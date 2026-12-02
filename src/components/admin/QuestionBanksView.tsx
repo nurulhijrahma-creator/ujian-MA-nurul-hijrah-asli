@@ -1,6 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { BookPlus, Library, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
+import {
+  filterBanksForUser,
+  getTeacherSubjectLabel,
+  getTeacherSubjects,
+} from '../../utils/teacherScope';
 import type { OptionLetter, QuestionBank, QuestionItem, QuestionType, UserAccount } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 import { SmartAiImporterModal } from './SmartAiImporterModal';
@@ -11,13 +16,19 @@ interface QuestionBanksViewProps {
 
 export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUser }) => {
   const { banks, subjects, upsertBank, deleteBank } = useCbtStore();
-  const [selectedBankId, setSelectedBankId] = useState<string>(banks[0]?.id ?? '');
+  const [selectedBankId, setSelectedBankId] = useState<string>('');
   const [importerOpen, setImporterOpen] = useState(false);
+
+  const isGuru = currentUser.role === 'guru';
+  const teacherSubjects = useMemo(
+    () => getTeacherSubjects(currentUser, subjects),
+    [currentUser, subjects]
+  );
 
   // New Bank form
   const [showNewBank, setShowNewBank] = useState(false);
   const [bankJudul, setBankJudul] = useState('');
-  const [bankMapelId, setBankMapelId] = useState(subjects[0]?.id ?? '');
+  const [bankMapelId, setBankMapelId] = useState('');
   const [bankTingkat, setBankTingkat] = useState<QuestionBank['tingkat']>('XII');
 
   // Quick Manual Add Question form
@@ -34,15 +45,14 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
   const [kunciIsian, setKunciIsian] = useState('');
   const [bobot, setBobot] = useState(1);
 
-  const visibleBanks = useMemo(() => {
-    if (currentUser.role !== 'guru') return banks;
-    return banks.filter(
-      (b) =>
-        b.guruId === currentUser.id ||
-        (currentUser.mapelAmpuan &&
-          b.mapelNama.toLowerCase().includes(currentUser.mapelAmpuan.toLowerCase()))
-    );
-  }, [banks, currentUser]);
+  const visibleBanks = useMemo(
+    () => filterBanksForUser(banks, currentUser, subjects),
+    [banks, currentUser, subjects]
+  );
+
+  const resolvedBankMapelId = teacherSubjects.some((s) => s.id === bankMapelId)
+    ? bankMapelId
+    : teacherSubjects[0]?.id ?? '';
 
   const activeBank =
     visibleBanks.find((b) => b.id === selectedBankId) ?? visibleBanks[0] ?? null;
@@ -50,7 +60,8 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
   const handleCreateBank = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bankJudul.trim()) return;
-    const subj = subjects.find((s) => s.id === bankMapelId) ?? subjects[0];
+    const subj =
+      teacherSubjects.find((s) => s.id === resolvedBankMapelId) ?? teacherSubjects[0];
     if (!subj) return;
     const created: QuestionBank = {
       id: `bank_${Date.now().toString(36)}`,
@@ -131,6 +142,21 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
 
   return (
     <div className="space-y-5">
+      {isGuru && (
+        <div
+          data-testid="guru-scope-banner-bank"
+          className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-xs sm:text-sm text-emerald-950 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>
+            Portal Bank Soal khusus mapel ampuan Anda:{' '}
+            <strong>{getTeacherSubjectLabel(currentUser, subjects)}</strong>
+          </span>
+          {teacherSubjects.length === 0 && (
+            <StatusBadge tone="yellow" label="Belum ada mapel ditugaskan oleh Admin" />
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Bank List */}
         <section className="lg:col-span-4 rounded-xl bg-white border border-slate-200 shadow-sm p-4 space-y-3">
@@ -141,8 +167,9 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
             </h2>
             <button
               type="button"
+              disabled={teacherSubjects.length === 0}
               onClick={() => setShowNewBank((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#047857] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#065f46]"
+              className="inline-flex items-center gap-1 rounded-lg bg-[#047857] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#065f46] disabled:bg-slate-300 disabled:cursor-not-allowed"
             >
               <Plus className="h-3.5 w-3.5" /> Buat Bank
             </button>
@@ -160,11 +187,12 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
               />
               <div className="grid grid-cols-2 gap-2">
                 <select
-                  value={bankMapelId}
+                  aria-label="Mata Pelajaran Bank Soal"
+                  value={resolvedBankMapelId}
                   onChange={(e) => setBankMapelId(e.target.value)}
                   className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                 >
-                  {subjects.map((s) => (
+                  {teacherSubjects.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.nama}
                     </option>

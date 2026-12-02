@@ -14,13 +14,24 @@ import {
   buildMonitoringLogSummary,
   exportMonitoringLogsPdf,
 } from '../../utils/monitoringLogPdf';
-import type { ExamSession } from '../../types';
+import {
+  filterSchedulesForUser,
+  filterSessionsForUser,
+  filterSurveillanceForUser,
+  getTeacherSubjectLabel,
+} from '../../utils/teacherScope';
+import type { ExamSession, UserAccount } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
-export const LiveMonitoringView: React.FC = () => {
+interface LiveMonitoringViewProps {
+  currentUser: UserAccount;
+}
+
+export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentUser }) => {
   const {
     sessions,
     schedules,
+    subjects,
     surveillance,
     webrtcSignals,
     patchSession,
@@ -29,19 +40,41 @@ export const LiveMonitoringView: React.FC = () => {
     cleanupOldSurveillance,
   } = useCbtStore();
 
+  const isGuru = currentUser.role === 'guru';
+  const scopedSchedules = useMemo(
+    () => filterSchedulesForUser(schedules, currentUser, subjects),
+    [currentUser, schedules, subjects]
+  );
+  const scopedSessions = useMemo(
+    () => filterSessionsForUser(sessions, schedules, currentUser, subjects),
+    [currentUser, schedules, sessions, subjects]
+  );
+  const scopedSurveillance = useMemo(
+    () => filterSurveillanceForUser(surveillance, schedules, currentUser, subjects),
+    [currentUser, schedules, subjects, surveillance]
+  );
+  const scopedSessionIds = useMemo(
+    () => new Set(scopedSessions.map((s) => s.id)),
+    [scopedSessions]
+  );
+
   const [filterScheduleId, setFilterScheduleId] = useState('');
   const [cleanupMsg, setCleanupMsg] = useState('');
   const [liveStreams, setLiveStreams] = useState<Record<string, MediaStream>>({});
   const peersRef = useRef<Record<string, RTCPeerConnection>>({});
 
   const visibleSessions = useMemo(
-    () => sessions.filter((s) => !filterScheduleId || s.scheduleId === filterScheduleId),
-    [filterScheduleId, sessions]
+    () => scopedSessions.filter((s) => !filterScheduleId || s.scheduleId === filterScheduleId),
+    [filterScheduleId, scopedSessions]
   );
 
   const selectedScheduleLabel = useMemo(
-    () => schedules.find((sch) => sch.id === filterScheduleId)?.judul ?? 'Semua Jadwal Ujian',
-    [filterScheduleId, schedules]
+    () =>
+      scopedSchedules.find((sch) => sch.id === filterScheduleId)?.judul ??
+      (isGuru
+        ? `Semua Jadwal ${getTeacherSubjectLabel(currentUser, subjects)}`
+        : 'Semua Jadwal Ujian'),
+    [currentUser, filterScheduleId, isGuru, scopedSchedules, subjects]
   );
 
   const printSummary = useMemo(
@@ -53,7 +86,12 @@ export const LiveMonitoringView: React.FC = () => {
   useEffect(() => {
     const connectPeers = async () => {
       for (const sig of webrtcSignals) {
-        if (!sig.offer || peersRef.current[sig.sessionId] || typeof RTCPeerConnection === 'undefined') {
+        if (
+          !scopedSessionIds.has(sig.sessionId) ||
+          !sig.offer ||
+          peersRef.current[sig.sessionId] ||
+          typeof RTCPeerConnection === 'undefined'
+        ) {
           continue;
         }
         const pc = new RTCPeerConnection({
@@ -109,7 +147,7 @@ export const LiveMonitoringView: React.FC = () => {
       }
     };
     void connectPeers();
-  }, [upsertWebRtcSignal, webrtcSignals]);
+  }, [scopedSessionIds, upsertWebRtcSignal, webrtcSignals]);
 
   useEffect(() => {
     const peers = peersRef.current;
@@ -155,11 +193,21 @@ export const LiveMonitoringView: React.FC = () => {
   };
 
   const totalStorageKb = Math.round(
-    surveillance.reduce((acc, m) => acc + (m.sizeBytes || 0), 0) / 1024
+    scopedSurveillance.reduce((acc, m) => acc + (m.sizeBytes || 0), 0) / 1024
   );
 
   return (
     <div className="space-y-6">
+      {isGuru && (
+        <div
+          data-testid="guru-scope-banner-monitoring"
+          className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-xs sm:text-sm text-emerald-950 no-print"
+        >
+          Live Monitoring terfokus pada peserta ujian mata pelajaran ampuan Anda:{' '}
+          <strong>{getTeacherSubjectLabel(currentUser, subjects)}</strong>
+        </div>
+      )}
+
       {/* Controls & Storage Governance Bar */}
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5 flex flex-wrap items-center justify-between gap-4 no-print">
         <div className="flex flex-wrap items-center gap-3">
@@ -169,15 +217,15 @@ export const LiveMonitoringView: React.FC = () => {
             onChange={(e) => setFilterScheduleId(e.target.value)}
             className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
           >
-            <option value="">Semua Jadwal Ujian</option>
-            {schedules.map((sch) => (
+            <option value="">{isGuru ? 'Semua Jadwal Mapel Saya' : 'Semua Jadwal Ujian'}</option>
+            {scopedSchedules.map((sch) => (
               <option key={sch.id} value={sch.id}>
                 {sch.judul} ({sch.status})
               </option>
             ))}
           </select>
           <span className="text-xs text-slate-600 tabular-nums">
-            Total media tersimpan: <strong>{surveillance.length} file</strong> ({totalStorageKb} KB)
+            Total media tersimpan: <strong>{scopedSurveillance.length} file</strong> ({totalStorageKb} KB)
           </span>
         </div>
 
@@ -344,7 +392,7 @@ export const LiveMonitoringView: React.FC = () => {
           </h2>
         </div>
 
-        {visibleSessions.length === 0 && surveillance.length === 0 ? (
+        {visibleSessions.length === 0 && scopedSurveillance.length === 0 ? (
           <p className="text-sm text-slate-500">
             Kamera siswa akan muncul di sini saat jadwal dengan mode kamera aktif berlangsung.
           </p>

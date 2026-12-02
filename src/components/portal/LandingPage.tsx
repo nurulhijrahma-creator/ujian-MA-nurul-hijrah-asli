@@ -1,5 +1,5 @@
 import React from 'react';
-import { GraduationCap, ShieldCheck, ArrowRight, RefreshCw } from 'lucide-react';
+import { GraduationCap, ShieldCheck, ArrowRight, RefreshCw, Radio } from 'lucide-react';
 import { SchoolLogo } from '../common/SchoolLogo';
 import { PwaInstallPanel } from '../common/PwaInstallPanel';
 import { StatusBadge } from '../common/StatusBadge';
@@ -14,7 +14,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   onSelectStudent,
   onSelectAdmin,
 }) => {
-  const { dbStatus, schedules, refreshFromServer } = useCbtStore();
+  const { dbStatus, schedules, globalBroadcast, refreshFromServer } = useCbtStore();
   const activeExamCount = schedules.filter((s) => s.status === 'Aktif').length;
 
   return (
@@ -64,6 +64,27 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             Saat ini tersedia <strong className="text-emerald-800 tabular-nums">{activeExamCount}</strong> jadwal ujian aktif yang siap dikerjakan peserta.
           </p>
         </div>
+
+        {globalBroadcast && (
+          <div
+            data-testid="global-broadcast-banner"
+            aria-live="polite"
+            className="mx-auto max-w-3xl rounded-xl border border-emerald-200 bg-emerald-50/90 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950 shadow-sm"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Radio className="h-4 w-4 text-emerald-700 shrink-0 animate-pulse" aria-hidden="true" />
+              <span className="font-semibold">Siaran Real-Time:</span>
+              <span className="truncate">{globalBroadcast.summary}</span>
+            </div>
+            <span className="font-mono text-[11px] text-emerald-800 shrink-0 tabular-nums">
+              {new Date(globalBroadcast.updatedAt).toLocaleTimeString('id-ID', {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              })}
+            </span>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
           <article className="rounded-xl bg-white border border-slate-200 shadow-sm p-6 sm:p-7 flex flex-col justify-between">

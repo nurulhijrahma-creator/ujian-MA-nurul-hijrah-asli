@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, RefreshCw, KeyRound, UserCheck } from 'lucide-react';
+import { ArrowLeft, RefreshCw, KeyRound, UserCheck, Radio } from 'lucide-react';
 import { SchoolLogo } from '../common/SchoolLogo';
 import { PwaInstallPanel } from '../common/PwaInstallPanel';
 import { StatusBadge } from '../common/StatusBadge';
@@ -16,7 +16,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
   onBack,
   onStartExam,
 }) => {
-  const { classes, schedules, banks, sessions, dbStatus, refreshFromServer, upsertSession } =
+  const { classes, schedules, banks, sessions, dbStatus, globalBroadcast, refreshFromServer, upsertSession } =
     useCbtStore();
 
   const activeSchedules = useMemo(
@@ -226,6 +226,27 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
               <span>Segarkan Jadwal</span>
             </button>
           </div>
+
+          {globalBroadcast && (
+            <div
+              data-testid="student-global-broadcast"
+              aria-live="polite"
+              className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50/90 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Radio className="h-3.5 w-3.5 text-emerald-700 shrink-0 animate-pulse" aria-hidden="true" />
+                <span className="font-semibold">Sinkron Otomatis:</span>
+                <span className="truncate">{globalBroadcast.summary}</span>
+              </div>
+              <span className="font-mono text-[11px] text-emerald-800 shrink-0 tabular-nums">
+                {new Date(globalBroadcast.updatedAt).toLocaleTimeString('id-ID', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}
+              </span>
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             {error && (

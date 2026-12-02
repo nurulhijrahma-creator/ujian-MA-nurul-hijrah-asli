@@ -26,6 +26,10 @@ export function normalizeUser(raw: Record<string, unknown>, docId: string): User
         ? 'operator'
         : 'guru';
 
+  const mapelIds = Array.isArray(raw.mapelIds)
+    ? raw.mapelIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : undefined;
+
   return {
     id: str(raw.id, docId),
     nama: str(raw.nama ?? raw.name, 'Pengguna'),
@@ -33,6 +37,7 @@ export function normalizeUser(raw: Record<string, unknown>, docId: string): User
     password: str(raw.password, ''),
     role,
     mapelAmpuan: str(raw.mapelAmpuan ?? raw.mapel, 'Semua Mata Pelajaran'),
+    ...(mapelIds && mapelIds.length > 0 ? { mapelIds } : {}),
     aktif: typeof raw.aktif === 'boolean' ? raw.aktif : true,
     createdAt: num(raw.createdAt, Date.now()),
   };

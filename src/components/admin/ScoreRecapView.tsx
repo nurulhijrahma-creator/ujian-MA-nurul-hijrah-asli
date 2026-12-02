@@ -14,10 +14,20 @@ import {
   toCsvString,
 } from '../../utils/csvAndExport';
 import { calculateSessionScore } from '../../utils/scoring';
-import type { ExamSession } from '../../types';
+import {
+  filterSchedulesForUser,
+  filterSessionsForUser,
+  getTeacherSubjectLabel,
+  getTeacherSubjects,
+} from '../../utils/teacherScope';
+import type { ExamSession, UserAccount } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
-export const ScoreRecapView: React.FC = () => {
+interface ScoreRecapViewProps {
+  currentUser: UserAccount;
+}
+
+export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) => {
   const {
     sessions,
     schedules,
@@ -28,6 +38,20 @@ export const ScoreRecapView: React.FC = () => {
     syncResultsToGoogleSheets,
   } = useCbtStore();
 
+  const isGuru = currentUser.role === 'guru';
+  const scopedSubjects = useMemo(
+    () => getTeacherSubjects(currentUser, subjects),
+    [currentUser, subjects]
+  );
+  const scopedSchedules = useMemo(
+    () => filterSchedulesForUser(schedules, currentUser, subjects),
+    [currentUser, schedules, subjects]
+  );
+  const scopedSessions = useMemo(
+    () => filterSessionsForUser(sessions, schedules, currentUser, subjects),
+    [currentUser, schedules, sessions, subjects]
+  );
+
   const [filterMapel, setFilterMapel] = useState('');
   const [filterKelas, setFilterKelas] = useState('');
   const [filterJadwal, setFilterJadwal] = useState('');
@@ -36,14 +60,14 @@ export const ScoreRecapView: React.FC = () => {
   const [syncMessage, setSyncMessage] = useState('');
 
   const finishedSessions = useMemo(() => {
-    return sessions.filter((s) => {
+    return scopedSessions.filter((s) => {
       if (s.status !== 'Selesai' && s.status !== 'Dikeluarkan') return false;
       if (filterMapel && s.mapelNama !== filterMapel) return false;
       if (filterKelas && s.kelasNama !== filterKelas) return false;
       if (filterJadwal && s.scheduleId !== filterJadwal) return false;
       return true;
     });
-  }, [filterJadwal, filterKelas, filterMapel, sessions]);
+  }, [filterJadwal, filterKelas, filterMapel, scopedSessions]);
 
   const getKkmForSession = (s: ExamSession) => {
     const sch = schedules.find((x) => x.id === s.scheduleId);
@@ -137,6 +161,16 @@ export const ScoreRecapView: React.FC = () => {
 
   return (
     <div className="space-y-5">
+      {isGuru && (
+        <div
+          data-testid="guru-scope-banner-rekap"
+          className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 text-xs sm:text-sm text-emerald-950"
+        >
+          Rekap nilai terfilter khusus mata pelajaran ampuan Anda:{' '}
+          <strong>{getTeacherSubjectLabel(currentUser, subjects)}</strong>
+        </div>
+      )}
+
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
         <div className="flex flex-wrap items-center justify-between gap-3 no-print">
           <div className="flex flex-wrap gap-2.5">
@@ -146,8 +180,8 @@ export const ScoreRecapView: React.FC = () => {
               onChange={(e) => setFilterMapel(e.target.value)}
               className="rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm"
             >
-              <option value="">Semua Mapel</option>
-              {Array.from(new Set(subjects.map((m) => m.nama))).map((nama) => (
+              <option value="">{isGuru ? 'Semua Mapel Ampuan' : 'Semua Mapel'}</option>
+              {Array.from(new Set(scopedSubjects.map((m) => m.nama))).map((nama) => (
                 <option key={nama} value={nama}>
                   {nama}
                 </option>
@@ -175,7 +209,7 @@ export const ScoreRecapView: React.FC = () => {
               className="rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm"
             >
               <option value="">Semua Jadwal</option>
-              {schedules.map((sc) => (
+              {scopedSchedules.map((sc) => (
                 <option key={sc.id} value={sc.id}>
                   {sc.judul}
                 </option>

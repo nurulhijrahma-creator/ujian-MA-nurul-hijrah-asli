@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { CbtStoreProvider } from './services/cbtStore';
+import React, { useMemo, useState } from 'react';
+import { CbtStoreProvider, useCbtStore } from './services/cbtStore';
 import { LandingPage } from './components/portal/LandingPage';
 import { AdminLoginPage } from './components/portal/AdminLoginPage';
 import { StudentLoginPage } from './components/student/StudentLoginPage';
@@ -21,7 +21,16 @@ import type { ExamSchedule, ExamSession, UserAccount } from './types';
 
 type AppRoute = 'landing' | 'student_login' | 'exam_room' | 'admin_login' | 'admin_portal';
 
+const GURU_RESTRICTED_MENUS = new Set<AdminMenuId>([
+  'guru',
+  'mapel',
+  'kelas',
+  'google_sheets',
+  'koneksi_db',
+]);
+
 function AppRouter() {
+  const { users } = useCbtStore();
   const [route, setRoute] = useState<AppRoute>('landing');
   const [adminUser, setAdminUser] = useState<UserAccount | null>(null);
   const [activeMenu, setActiveMenu] = useState<AdminMenuId>('dashboard');
@@ -29,6 +38,12 @@ function AppRouter() {
     session: ExamSession;
     schedule: ExamSchedule;
   } | null>(null);
+
+  // Resolve live account from real-time store so subject/profile updates apply immediately without re-login
+  const liveAdminUser = useMemo(
+    () => (adminUser ? users.find((u) => u.id === adminUser.id) ?? adminUser : null),
+    [adminUser, users]
+  );
 
   if (route === 'landing') {
     return (
@@ -77,32 +92,37 @@ function AppRouter() {
     );
   }
 
-  if (route === 'admin_portal' && adminUser) {
+  if (route === 'admin_portal' && liveAdminUser) {
+    const effectiveMenu: AdminMenuId =
+      liveAdminUser.role === 'guru' && GURU_RESTRICTED_MENUS.has(activeMenu)
+        ? 'dashboard'
+        : activeMenu;
+
     return (
       <AdminShell
-        currentUser={adminUser}
-        activeMenu={activeMenu}
+        currentUser={liveAdminUser}
+        activeMenu={effectiveMenu}
         onSelectMenu={setActiveMenu}
         onLogout={() => {
           setAdminUser(null);
           setRoute('landing');
         }}
       >
-        {activeMenu === 'dashboard' && (
-          <DashboardView currentUser={adminUser} onNavigate={setActiveMenu} />
+        {effectiveMenu === 'dashboard' && (
+          <DashboardView currentUser={liveAdminUser} onNavigate={setActiveMenu} />
         )}
-        {activeMenu === 'guru' && <TeachersView />}
-        {activeMenu === 'mapel' && <SubjectsView />}
-        {activeMenu === 'kelas' && <ClassesStudentsView />}
-        {activeMenu === 'bank_soal' && <QuestionBanksView currentUser={adminUser} />}
-        {activeMenu === 'jadwal' && <ExamSchedulesView />}
-        {activeMenu === 'rekap_nilai' && <ScoreRecapView />}
-        {activeMenu === 'analisis_nilai' && <ScoreAnalysisView />}
-        {activeMenu === 'live_monitoring' && <LiveMonitoringView />}
-        {activeMenu === 'google_sheets' && <GoogleSheetsView />}
-        {activeMenu === 'koneksi_db' && <DatabaseSettingsView />}
-        {activeMenu === 'akun_admin' && (
-          <AdminAccountView currentUser={adminUser} onUserUpdated={setAdminUser} />
+        {effectiveMenu === 'guru' && <TeachersView />}
+        {effectiveMenu === 'mapel' && <SubjectsView />}
+        {effectiveMenu === 'kelas' && <ClassesStudentsView />}
+        {effectiveMenu === 'bank_soal' && <QuestionBanksView currentUser={liveAdminUser} />}
+        {effectiveMenu === 'jadwal' && <ExamSchedulesView currentUser={liveAdminUser} />}
+        {effectiveMenu === 'rekap_nilai' && <ScoreRecapView currentUser={liveAdminUser} />}
+        {effectiveMenu === 'analisis_nilai' && <ScoreAnalysisView currentUser={liveAdminUser} />}
+        {effectiveMenu === 'live_monitoring' && <LiveMonitoringView currentUser={liveAdminUser} />}
+        {effectiveMenu === 'google_sheets' && <GoogleSheetsView />}
+        {effectiveMenu === 'koneksi_db' && <DatabaseSettingsView />}
+        {effectiveMenu === 'akun_admin' && (
+          <AdminAccountView currentUser={liveAdminUser} onUserUpdated={setAdminUser} />
         )}
       </AdminShell>
     );

@@ -4,6 +4,7 @@ import { SchoolLogo } from '../common/SchoolLogo';
 import { PwaInstallPanel } from '../common/PwaInstallPanel';
 import { StatusBadge } from '../common/StatusBadge';
 import { useCbtStore } from '../../services/cbtStore';
+import { unlockExamAlarmAudio } from '../../services/alarmAudioService';
 import { generateQuestionAndOptionOrders } from '../../utils/scoring';
 import type { ExamSchedule, ExamSession } from '../../types';
 
@@ -64,6 +65,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    unlockExamAlarmAudio();
     setError('');
 
     if (!namaSiswa.trim()) {

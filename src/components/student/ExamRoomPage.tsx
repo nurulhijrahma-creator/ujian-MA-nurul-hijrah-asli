@@ -10,15 +10,23 @@ import {
   Maximize2,
   Send,
   ShieldAlert,
+  Volume2,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
 import {
+  getExamAlarmTriggerCount,
+  startLoudExamAlarm,
+  stopLoudExamAlarm,
+  unlockExamAlarmAudio,
+} from '../../services/alarmAudioService';
+import {
   captureCompressedSnapshot,
   createLowBandwidthRecorder,
   uploadSurveillanceBlob,
 } from '../../services/surveillanceService';
+import { resolveLeaveReason, shouldSoundExamAlarm } from '../../utils/examAlarm';
 import { calculateSessionScore, isQuestionAnswered } from '../../utils/scoring';
 import type {
   ExamSchedule,
@@ -85,6 +93,8 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [alarmActive, setAlarmActive] = useState(false);
+  const [alarmTriggerCount, setAlarmTriggerCount] = useState(0);
   const [resetByProctorMsg, setResetByProctorMsg] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -93,6 +103,8 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const finishedOnceRef = useRef(false);
   const remoteSeenRef = useRef(Boolean(liveRemoteSession));
+  const wasFullscreenRef = useRef(false);
+  const cameraPromptPendingRef = useRef(false);
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
@@ -336,6 +348,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         return;
       }
       try {
+        cameraPromptPendingRef.current = true;
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: 'user',
@@ -345,6 +358,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           },
           audio: false,
         });
+        cameraPromptPendingRef.current = false;
         if (!active) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -478,6 +492,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           clipTimer = setInterval(triggerShortClip, 180_000);
         }
       } catch {
+        cameraPromptPendingRef.current = false;
         setCameraError('Kamera tidak diizinkan / tidak tersedia.');
       }
     };
@@ -516,9 +531,29 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     }
   }, [session.id, webrtcSignals]);
 
-  // Anti-cheat tab switch & fullscreen exit detection
+  // Keep Web Audio unlocked on any interaction inside the exam room
   useEffect(() => {
-    if (session.status !== 'Mengerjakan') return;
+    if (session.status !== 'Mengerjakan') {
+      stopLoudExamAlarm();
+      setAlarmActive(false);
+      return;
+    }
+    const warmAudio = () => unlockExamAlarmAudio();
+    window.addEventListener('pointerdown', warmAudio, { capture: true, passive: true });
+    window.addEventListener('keydown', warmAudio, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', warmAudio, { capture: true });
+      window.removeEventListener('keydown', warmAudio, { capture: true });
+    };
+  }, [session.status]);
+
+  // Anti-cheat tab switch, app-switch, blur/focus & fullscreen exit detection + auto-alarm
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) {
+      stopLoudExamAlarm();
+      setAlarmActive(false);
+      return;
+    }
     let lastRecorded = 0;
 
     const recordViolation = (reason: string) => {
@@ -563,6 +598,8 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       });
 
       if (limit > 0 && nextViolations >= limit) {
+        stopLoudExamAlarm();
+        setAlarmActive(false);
         setViolationWarning(
           `Batas pelanggaran (${limit}x) terlewati. Ujian Anda dikunci dan dikirim otomatis.`
         );
@@ -574,21 +611,72 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       }
     };
 
+    const syncAlarmWithActivity = (hasFocusOverride?: boolean) => {
+      if (cameraPromptPendingRef.current) return;
+      const fs = Boolean(document.fullscreenElement);
+      const snapshot = {
+        examStatus: sessionRef.current.status,
+        isHidden: document.hidden,
+        hasFocus:
+          typeof hasFocusOverride === 'boolean' ? hasFocusOverride : document.hasFocus(),
+        wasFullscreen: wasFullscreenRef.current,
+        isFullscreen: fs,
+      };
+
+      if (shouldSoundExamAlarm(snapshot)) {
+        startLoudExamAlarm();
+        setAlarmActive(true);
+        setAlarmTriggerCount(getExamAlarmTriggerCount());
+        const reason = resolveLeaveReason(snapshot);
+        if (reason) recordViolation(reason);
+      } else {
+        stopLoudExamAlarm();
+        setAlarmActive(false);
+      }
+    };
+
     const handleVisibility = () => {
-      if (document.hidden) recordViolation('Pindah tab / meminimalkan browser');
+      syncAlarmWithActivity();
+    };
+    const handleWindowBlur = () => {
+      syncAlarmWithActivity(false);
+    };
+    const handleWindowFocus = () => {
+      syncAlarmWithActivity(true);
+    };
+    const handlePageHide = () => {
+      syncAlarmWithActivity(false);
     };
     const handleFsChange = () => {
       const fs = Boolean(document.fullscreenElement);
+      if (fs) {
+        wasFullscreenRef.current = true;
+      }
       setIsFullscreen(fs);
+      syncAlarmWithActivity();
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('pagehide', handlePageHide);
     document.addEventListener('fullscreenchange', handleFsChange);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('pagehide', handlePageHide);
       document.removeEventListener('fullscreenchange', handleFsChange);
+      stopLoudExamAlarm();
     };
-  }, [finalizeExam, liveSchedule.batasPelanggaranTab, persistSessionUpdate, session.status, takeAndUploadSnapshot]);
+  }, [
+    finalizeExam,
+    liveSchedule.batasPelanggaranTab,
+    persistSessionUpdate,
+    resetByProctorMsg,
+    session.status,
+    takeAndUploadSnapshot,
+  ]);
 
   const requestFullscreen = async () => {
     try {
@@ -727,7 +815,12 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   ).length;
 
   return (
-    <div className="min-h-screen bg-[#f3f4f6] flex flex-col">
+    <div
+      data-testid="exam-room-root"
+      data-alarm-active={alarmActive ? 'true' : 'false'}
+      data-alarm-count={alarmTriggerCount}
+      className="min-h-screen bg-[#f3f4f6] flex flex-col"
+    >
       {/* Sticky Exam Header */}
       <header className="sticky top-0 z-30 bg-[#064e3b] text-white shadow-sm">
         <div className="mx-auto max-w-7xl px-3 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
@@ -781,6 +874,32 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           </div>
         </div>
       </header>
+
+      {alarmActive && (
+        <div
+          data-testid="exam-alarm-banner"
+          role="alert"
+          aria-live="assertive"
+          className="bg-rose-700 text-white border-b-2 border-rose-900 px-4 py-3 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3 shadow-md"
+        >
+          <div className="flex items-center gap-2.5 font-bold">
+            <Volume2 className="h-5 w-5 shrink-0 animate-bounce" aria-hidden="true" />
+            <span>
+              ALARM AKTIF! Anda terdeteksi keluar atau menggunakan aplikasi lain — segera kembali
+              ke halaman ujian agar alarm mati otomatis.
+            </span>
+          </div>
+          {wasFullscreenRef.current && !isFullscreen && (
+            <button
+              type="button"
+              onClick={() => void requestFullscreen()}
+              className="rounded-lg bg-white text-rose-800 px-3 py-1.5 text-xs font-bold hover:bg-rose-50 shrink-0"
+            >
+              Aktifkan Layar Penuh Kembali
+            </button>
+          )}
+        </div>
+      )}
 
       {violationWarning && (
         <div

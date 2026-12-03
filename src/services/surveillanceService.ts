@@ -72,9 +72,11 @@ export function createLowBandwidthRecorder(
   return recorder;
 }
 
+let unavailableBucket: string | null = null;
+
 /**
  * Uploads surveillance Blob strictly to Firebase Storage (returning download URL for Firestore),
- * with safe fallback to compact data URL if Storage rules or offline mode block upload.
+ * with safe fallback to compact data URL if Storage bucket/rules block upload.
  */
 export async function uploadSurveillanceBlob(
   blob: Blob,
@@ -84,10 +86,11 @@ export async function uploadSurveillanceBlob(
   ext: 'jpg' | 'webm'
 ): Promise<{ url: string; storagePath?: string; sizeBytes: number }> {
   const storage = getActiveStorage();
+  const bucket = storage?.app?.options?.storageBucket ?? null;
   const timestamp = Date.now();
   const storagePath = `surveillance/${scheduleId}/${sessionId}/${timestamp}.${ext}`;
 
-  if (storage) {
+  if (storage && bucket && unavailableBucket !== bucket) {
     try {
       const storageRef = ref(storage, storagePath);
       await uploadBytes(storageRef, blob, {
@@ -96,7 +99,8 @@ export async function uploadSurveillanceBlob(
       const url = await getDownloadURL(storageRef);
       return { url, storagePath, sizeBytes: blob.size };
     } catch {
-      // Fall back gracefully if Firebase Storage bucket rules reject unauthenticated write
+      unavailableBucket = bucket;
+      // Fall back gracefully if Firebase Storage bucket is not provisioned or rules block write
     }
   }
 

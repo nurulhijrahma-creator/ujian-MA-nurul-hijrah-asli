@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CbtStoreProvider, useCbtStore } from './services/cbtStore';
 import { LandingPage } from './components/portal/LandingPage';
 import { AdminLoginPage } from './components/portal/AdminLoginPage';
@@ -17,6 +17,7 @@ import { LiveMonitoringView } from './components/admin/LiveMonitoringView';
 import { GoogleSheetsView } from './components/admin/GoogleSheetsView';
 import { DatabaseSettingsView } from './components/admin/DatabaseSettingsView';
 import { AdminAccountView } from './components/admin/AdminAccountView';
+import { readActiveExamLock, saveActiveExamLock } from './utils/examSecurity';
 import type { ExamSchedule, ExamSession, UserAccount } from './types';
 
 type AppRoute = 'landing' | 'student_login' | 'exam_room' | 'admin_login' | 'admin_portal';
@@ -30,7 +31,7 @@ const GURU_RESTRICTED_MENUS = new Set<AdminMenuId>([
 ]);
 
 function AppRouter() {
-  const { users } = useCbtStore();
+  const { loading, users, sessions, schedules } = useCbtStore();
   const [route, setRoute] = useState<AppRoute>('landing');
   const [adminUser, setAdminUser] = useState<UserAccount | null>(null);
   const [activeMenu, setActiveMenu] = useState<AdminMenuId>('dashboard');
@@ -38,6 +39,28 @@ function AppRouter() {
     session: ExamSession;
     schedule: ExamSchedule;
   } | null>(null);
+
+  // Restore locked student exam automatically on page refresh if session is still active ('Mengerjakan')
+  useEffect(() => {
+    if (activeExam || route === 'exam_room') return;
+    const lock = readActiveExamLock();
+    if (!lock) return;
+
+    const matchedSession = sessions.find((s) => s.id === lock.sessionId);
+    const matchedSchedule = schedules.find((sc) => sc.id === lock.scheduleId);
+
+    if (matchedSession && matchedSchedule) {
+      if (matchedSession.status === 'Mengerjakan') {
+        setActiveExam({ session: matchedSession, schedule: matchedSchedule });
+        setRoute('exam_room');
+      } else {
+        saveActiveExamLock(null);
+      }
+    } else if (!loading) {
+      // If finished loading from Firestore/local and session no longer exists (e.g. reset by proctor), clear stale lock
+      saveActiveExamLock(null);
+    }
+  }, [activeExam, loading, route, schedules, sessions]);
 
   // Resolve live account from real-time store so subject/profile updates apply immediately without re-login
   const liveAdminUser = useMemo(
@@ -59,6 +82,11 @@ function AppRouter() {
       <StudentLoginPage
         onBack={() => setRoute('landing')}
         onStartExam={(session, schedule) => {
+          saveActiveExamLock({
+            sessionId: session.id,
+            scheduleId: schedule.id,
+            startedAt: session.startedAt,
+          });
           setActiveExam({ session, schedule });
           setRoute('exam_room');
         }}
@@ -72,6 +100,7 @@ function AppRouter() {
         initialSession={activeExam.session}
         initialSchedule={activeExam.schedule}
         onExitExam={() => {
+          saveActiveExamLock(null);
           setActiveExam(null);
           setRoute('landing');
         }}

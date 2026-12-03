@@ -41,7 +41,7 @@ export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUse
   const [judul, setJudul] = useState('');
   const [mapelId, setMapelId] = useState('');
   const [bankId, setBankId] = useState('');
-  const [selectedKelasIds, setSelectedKelasIds] = useState<string[]>(classes.map((c) => c.id));
+  const [deselectedKelasIds, setDeselectedKelasIds] = useState<string[]>([]);
   const [jumlahSoal, setJumlahSoal] = useState(20);
   const [durasiMenit, setDurasiMenit] = useState(60);
   const [acakSoal, setAcakSoal] = useState(true);
@@ -51,6 +51,11 @@ export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUse
   const [sesi, setSesi] = useState('Sesi 1 (07.30 - 09.30)');
   const [token, setToken] = useState(randomToken);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const selectedKelasIds = useMemo(
+    () => classes.map((c) => c.id).filter((id) => !deselectedKelasIds.includes(id)),
+    [classes, deselectedKelasIds]
+  );
 
   const activeSubject =
     scopedSubjects.find((s) => s.id === mapelId) ?? scopedSubjects[0] ?? null;
@@ -67,7 +72,7 @@ export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUse
     null;
 
   const toggleClass = (id: string) => {
-    setSelectedKelasIds((prev) =>
+    setDeselectedKelasIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
   };
@@ -88,7 +93,7 @@ export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUse
       durasiMenit: Math.max(5, durasiMenit),
       acakSoal,
       acakOpsi,
-      batasPelanggaranTab: Math.max(0, batasTab),
+      batasPelanggaranTab: Math.max(3, batasTab),
       modeKamera,
       sesi: sesi.trim() || 'Sesi 1',
       token: token.trim().toUpperCase() || randomToken(),
@@ -205,26 +210,28 @@ export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUse
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">Batas Pelanggaran Tab</label>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Dispensasi Keluar (Auto-Submit jika &gt; batas)
+            </label>
             <input
               type="number"
-              min={0}
+              min={3}
               value={batasTab}
               onChange={(e) => setBatasTab(Number(e.target.value))}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">Mode Kamera Pengawas</label>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Mode Kamera Wajib</label>
             <select
               value={modeKamera}
               onChange={(e) => setModeKamera(e.target.value as CameraMode)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             >
-              <option value="off">Nonaktif (Hemat Kuota Maksimal)</option>
-              <option value="snapshot">Snapshot Berkala (JPEG ≤30KB)</option>
-              <option value="webrtc_live">Live Streaming WebRTC P2P (Tanpa Rekam)</option>
-              <option value="record_360p">Rekam Klip Terkompresi 360p</option>
+              <option value="snapshot">Snapshot Berkala Wajib (JPEG ≤30KB)</option>
+              <option value="webrtc_live">Live Streaming WebRTC P2P Wajib (Tanpa Rekam)</option>
+              <option value="record_360p">Rekam Klip Terkompresi 360p Wajib</option>
+              <option value="off">Wajib Aktif Minimal (Snapshot Otomatis)</option>
             </select>
           </div>
 
@@ -324,7 +331,7 @@ export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUse
                   </div>
                   <p className="text-xs text-slate-600">
                     {sch.mapelNama} · {sch.sesi} · {sch.jumlahSoal} Soal · {sch.durasiMenit} Menit ·
-                    Batas Tab: {sch.batasPelanggaranTab}x · Kamera:{' '}
+                    Dispensasi Keluar: {Math.max(3, sch.batasPelanggaranTab)}x · Kamera:{' '}
                     <strong>{sch.modeKamera}</strong>
                   </p>
                   <div className="flex items-center gap-2 pt-1">

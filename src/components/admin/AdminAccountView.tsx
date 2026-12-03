@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Save, Shield } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
 import type { UserAccount } from '../../types';
@@ -17,6 +17,12 @@ export const AdminAccountView: React.FC<AdminAccountViewProps> = ({
   const [username, setUsername] = useState(currentUser.username);
   const [password, setPassword] = useState(currentUser.password);
   const [savedMsg, setSavedMsg] = useState('');
+
+  useEffect(() => {
+    setNama(currentUser.nama);
+    setUsername(currentUser.username);
+    setPassword(currentUser.password);
+  }, [currentUser.nama, currentUser.password, currentUser.username]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();

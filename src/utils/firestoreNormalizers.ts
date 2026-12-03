@@ -80,7 +80,7 @@ export function normalizeStudent(raw: Record<string, unknown>, docId: string): S
 export function normalizeBank(raw: Record<string, unknown>, docId: string): QuestionBank {
   const tRaw = str(raw.tingkat, 'XII').toUpperCase();
   const tingkat: QuestionBank['tingkat'] =
-    tRaw === 'X' ? 'X' : tRaw === 'XI' ? 'XI' : 'XII';
+    tRaw === 'X' ? 'X' : tRaw === 'XI' ? 'XI' : tRaw === 'SEMUA' ? 'Semua' : 'XII';
   const questions = Array.isArray(raw.questions)
     ? raw.questions
     : Array.isArray(raw.soal)

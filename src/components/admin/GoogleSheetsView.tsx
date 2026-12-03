@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FileSpreadsheet, Save, Send } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
 
@@ -19,6 +19,11 @@ export const GoogleSheetsView: React.FC = () => {
   const [webhookUrl, setWebhookUrl] = useState(sheetsConfig.webhookUrl);
   const [autoSyncOnSubmit, setAutoSyncOnSubmit] = useState(sheetsConfig.autoSyncOnSubmit);
   const [statusMsg, setStatusMsg] = useState('');
+
+  useEffect(() => {
+    setWebhookUrl(sheetsConfig.webhookUrl);
+    setAutoSyncOnSubmit(sheetsConfig.autoSyncOnSubmit);
+  }, [sheetsConfig.autoSyncOnSubmit, sheetsConfig.webhookUrl]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();

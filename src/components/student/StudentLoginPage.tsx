@@ -1,10 +1,22 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowLeft, RefreshCw, KeyRound, UserCheck, Radio } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Camera,
+  CheckCircle2,
+  KeyRound,
+  Maximize2,
+  Radio,
+  RefreshCw,
+  ShieldCheck,
+  UserCheck,
+  VideoOff,
+} from 'lucide-react';
 import { SchoolLogo } from '../common/SchoolLogo';
 import { PwaInstallPanel } from '../common/PwaInstallPanel';
 import { StatusBadge } from '../common/StatusBadge';
 import { useCbtStore } from '../../services/cbtStore';
 import { unlockExamAlarmAudio } from '../../services/alarmAudioService';
+import { isMediaStreamActive } from '../../utils/examSecurity';
 import { generateQuestionAndOptionOrders } from '../../utils/scoring';
 import type { ExamSchedule, ExamSession } from '../../types';
 
@@ -17,8 +29,16 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
   onBack,
   onStartExam,
 }) => {
-  const { classes, schedules, banks, sessions, dbStatus, globalBroadcast, refreshFromServer, upsertSession } =
-    useCbtStore();
+  const {
+    classes,
+    schedules,
+    banks,
+    sessions,
+    dbStatus,
+    globalBroadcast,
+    refreshFromServer,
+    upsertSession,
+  } = useCbtStore();
 
   const activeSchedules = useMemo(
     () => schedules.filter((s) => s.status === 'Aktif'),
@@ -45,6 +65,12 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
   const [tokenInput, setTokenInput] = useState('');
   const [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const [cameraState, setCameraState] = useState<'idle' | 'requesting' | 'active' | 'error'>('idle');
+  const [cameraErrorMsg, setCameraErrorMsg] = useState('');
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewStreamRef = useRef<MediaStream | null>(null);
 
   const selectedScheduleId = activeSchedules.some((s) => s.id === scheduleId)
     ? scheduleId
@@ -53,6 +79,87 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
   const selectedKelasId = uniqueClasses.some((c) => c.id === kelasId)
     ? kelasId
     : uniqueClasses[0]?.id ?? '';
+
+  const stopPreviewStream = useCallback(() => {
+    if (previewStreamRef.current) {
+      previewStreamRef.current.getTracks().forEach((track) => track.stop());
+      previewStreamRef.current = null;
+    }
+    if (previewVideoRef.current) {
+      previewVideoRef.current.srcObject = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopPreviewStream();
+    };
+  }, [stopPreviewStream]);
+
+  useEffect(() => {
+    if (cameraState === 'active' && previewVideoRef.current && previewStreamRef.current) {
+      previewVideoRef.current.srcObject = previewStreamRef.current;
+    }
+  }, [cameraState]);
+
+  const requestCameraAccess = useCallback(async (): Promise<boolean> => {
+    if (isMediaStreamActive(previewStreamRef.current)) {
+      setCameraState('active');
+      setCameraErrorMsg('');
+      return true;
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setCameraState('error');
+      setCameraErrorMsg(
+        'Perangkat atau browser tidak mendukung kamera. Gunakan perangkat berkamera untuk mengikuti ujian.'
+      );
+      return false;
+    }
+
+    setCameraState('requesting');
+    setCameraErrorMsg('');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: 'user',
+          width: { ideal: 480, max: 640 },
+          height: { ideal: 360, max: 360 },
+          frameRate: { ideal: 12, max: 15 },
+        },
+        audio: false,
+      });
+
+      if (!isMediaStreamActive(stream)) {
+        stream.getTracks().forEach((t) => t.stop());
+        setCameraState('error');
+        setCameraErrorMsg('Kamera tidak mengirimkan video aktif. Pastikan kamera tidak sedang dipakai aplikasi lain.');
+        return false;
+      }
+
+      stopPreviewStream();
+      previewStreamRef.current = stream;
+      if (previewVideoRef.current) {
+        previewVideoRef.current.srcObject = stream;
+      }
+      stream.getVideoTracks().forEach((track) => {
+        track.onended = () => {
+          setCameraState('error');
+          setCameraErrorMsg('Koneksi kamera terputus. Aktifkan kembali kamera sebelum memulai ujian.');
+        };
+      });
+
+      setCameraState('active');
+      setCameraErrorMsg('');
+      return true;
+    } catch {
+      setCameraState('error');
+      setCameraErrorMsg(
+        'Izin kamera ditolak atau kamera tidak ditemukan. Anda wajib menyalakan kamera untuk memulai ujian.'
+      );
+      return false;
+    }
+  }, [stopPreviewStream]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -65,6 +172,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     unlockExamAlarmAudio();
     setError('');
 
@@ -109,7 +217,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       return;
     }
 
-    // Resume existing active session if student disconnected and re-entered
+    // Resume existing active session check before locking into exam
     const existing = sessions.find(
       (s) =>
         s.scheduleId === schedule.id &&
@@ -117,68 +225,99 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
     );
 
     if (existing && existing.status === 'Selesai') {
-      setError('No. Peserta ini sudah menyelesaikan ujian pada jadwal yang dipilih. Hubungi pengawas untuk reset login jika diperlukan.');
+      setError(
+        'No. Peserta ini sudah menyelesaikan ujian pada jadwal yang dipilih. Hubungi pengawas untuk reset login jika diperlukan.'
+      );
       return;
     }
 
     if (existing && existing.status === 'Dikeluarkan') {
-      setError('Sesi Anda dikunci karena melewati batas pelanggaran. Hubungi pengawas untuk reset login.');
+      setError(
+        'Sesi Anda sudah dikunci dan dikirim otomatis karena melewati batas pelanggaran. Hubungi pengawas untuk reset login.'
+      );
       return;
     }
 
-    if (existing && existing.status === 'Mengerjakan') {
-      const resumed: ExamSession = {
-        ...existing,
+    setSubmitting(true);
+    try {
+      // Mandatory camera gate: students CANNOT start exam unless camera is verified active
+      const camOk = await requestCameraAccess();
+      if (!camOk) {
+        setError(
+          'Kamera wajib dinyalakan sebelum memulai ujian. Aktifkan kamera terlebih dahulu, lalu tekan Lanjutkan.'
+        );
+        return;
+      }
+
+      // Attempt native fullscreen entry immediately on start action
+      try {
+        if (document.fullscreenEnabled && !document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        }
+      } catch {
+        // ExamRoomPage will reinforce fullscreen lock overlay if browser prevented async fullscreen
+      }
+
+      // Release login preview camera tracks cleanly so ExamRoomPage acquires camera without conflict
+      stopPreviewStream();
+
+      if (existing && existing.status === 'Mengerjakan') {
+        const resumed: ExamSession = {
+          ...existing,
+          namaSiswa: namaSiswa.trim(),
+          kelasId: matchedScheduledClass.id,
+          kelasNama: matchedScheduledClass.nama,
+          cameraActive: true,
+          lastHeartbeat: Date.now(),
+          connectionState: dbStatus.mode === 'firebase' ? 'online' : 'offline',
+        };
+        await upsertSession(resumed);
+        onStartExam(resumed, schedule);
+        return;
+      }
+
+      const { questionOrder, optionOrders } = generateQuestionAndOptionOrders(
+        bank.questions,
+        schedule.jumlahSoal,
+        schedule.acakSoal,
+        schedule.acakOpsi,
+        `${schedule.id}:${noPeserta.trim().toUpperCase()}`
+      );
+
+      const newSession: ExamSession = {
+        id: `ses_${schedule.id}_${noPeserta.trim().replace(/[^a-zA-Z0-9_-]/g, '')}_${Date.now().toString(36)}`,
+        scheduleId: schedule.id,
+        scheduleJudul: schedule.judul,
+        mapelNama: schedule.mapelNama,
         namaSiswa: namaSiswa.trim(),
+        noPeserta: noPeserta.trim(),
         kelasId: matchedScheduledClass.id,
         kelasNama: matchedScheduledClass.nama,
+        status: 'Mengerjakan',
+        startedAt: Date.now(),
+        extraMinutes: 0,
+        currentQuestionIndex: 0,
+        totalQuestions: questionOrder.length,
+        answeredCount: 0,
+        questionOrder,
+        optionOrders,
+        answers: {},
+        tabViolations: 0,
+        violationLogs: [],
+        skorOtomatis: 0,
+        skorManual: {},
+        nilaiAkhir: 0,
+        perluKoreksiEsai: false,
         lastHeartbeat: Date.now(),
+        cameraActive: true,
         connectionState: dbStatus.mode === 'firebase' ? 'online' : 'offline',
       };
-      await upsertSession(resumed);
-      onStartExam(resumed, schedule);
-      return;
+
+      await upsertSession(newSession);
+      onStartExam(newSession, schedule);
+    } finally {
+      setSubmitting(false);
     }
-
-    const { questionOrder, optionOrders } = generateQuestionAndOptionOrders(
-      bank.questions,
-      schedule.jumlahSoal,
-      schedule.acakSoal,
-      schedule.acakOpsi,
-      `${schedule.id}:${noPeserta.trim().toUpperCase()}`
-    );
-
-    const newSession: ExamSession = {
-      id: `ses_${schedule.id}_${noPeserta.trim().replace(/[^a-zA-Z0-9_-]/g, '')}_${Date.now().toString(36)}`,
-      scheduleId: schedule.id,
-      scheduleJudul: schedule.judul,
-      mapelNama: schedule.mapelNama,
-      namaSiswa: namaSiswa.trim(),
-      noPeserta: noPeserta.trim(),
-      kelasId: matchedScheduledClass.id,
-      kelasNama: matchedScheduledClass.nama,
-      status: 'Mengerjakan',
-      startedAt: Date.now(),
-      extraMinutes: 0,
-      currentQuestionIndex: 0,
-      totalQuestions: questionOrder.length,
-      answeredCount: 0,
-      questionOrder,
-      optionOrders,
-      answers: {},
-      tabViolations: 0,
-      violationLogs: [],
-      skorOtomatis: 0,
-      skorManual: {},
-      nilaiAkhir: 0,
-      perluKoreksiEsai: false,
-      lastHeartbeat: Date.now(),
-      cameraActive: schedule.modeKamera !== 'off',
-      connectionState: dbStatus.mode === 'firebase' ? 'online' : 'offline',
-    };
-
-    await upsertSession(newSession);
-    onStartExam(newSession, schedule);
   };
 
   return (
@@ -188,7 +327,10 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={onBack}
+              onClick={() => {
+                stopPreviewStream();
+                onBack();
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-3 py-2 text-xs sm:text-sm font-medium text-white transition-colors min-h-[40px]"
             >
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
@@ -211,11 +353,9 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
         <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-6 sm:p-8">
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-5">
             <div>
-              <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
-                Masuk Ujian
-              </h1>
+              <h1 className="text-xl sm:text-2xl font-bold text-slate-900">Masuk Ujian</h1>
               <p className="mt-1 text-sm text-slate-600">
-                Lengkapi data peserta dan masukkan token sesi ujian aktif.
+                Lengkapi data peserta, nyalakan kamera pengawas, dan masukkan token ujian aktif.
               </p>
             </div>
             <button
@@ -224,7 +364,10 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
               disabled={refreshing}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors min-h-[40px]"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
               <span>Segarkan Jadwal</span>
             </button>
           </div>
@@ -254,6 +397,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
             {error && (
               <div
                 role="alert"
+                data-testid="student-login-error"
                 className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-800"
               >
                 {error}
@@ -262,7 +406,10 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="student-name" className="block text-sm font-semibold text-slate-700 mb-1.5">
+                <label
+                  htmlFor="student-name"
+                  className="block text-sm font-semibold text-slate-700 mb-1.5"
+                >
                   Nama Lengkap
                 </label>
                 <input
@@ -276,7 +423,10 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
               </div>
 
               <div>
-                <label htmlFor="student-no" className="block text-sm font-semibold text-slate-700 mb-1.5">
+                <label
+                  htmlFor="student-no"
+                  className="block text-sm font-semibold text-slate-700 mb-1.5"
+                >
                   No. Peserta Ujian
                 </label>
                 <input
@@ -292,7 +442,10 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="student-class" className="block text-sm font-semibold text-slate-700 mb-1.5">
+                <label
+                  htmlFor="student-class"
+                  className="block text-sm font-semibold text-slate-700 mb-1.5"
+                >
                   Kelas
                 </label>
                 <select
@@ -310,7 +463,10 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
               </div>
 
               <div>
-                <label htmlFor="student-schedule" className="block text-sm font-semibold text-slate-700 mb-1.5">
+                <label
+                  htmlFor="student-schedule"
+                  className="block text-sm font-semibold text-slate-700 mb-1.5"
+                >
                   Mata Pelajaran / Sesi Aktif
                 </label>
                 <select
@@ -333,7 +489,10 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
             </div>
 
             <div>
-              <label htmlFor="student-token" className="block text-sm font-semibold text-slate-700 mb-1.5">
+              <label
+                htmlFor="student-token"
+                className="block text-sm font-semibold text-slate-700 mb-1.5"
+              >
                 Token Ujian
               </label>
               <div className="relative">
@@ -349,13 +508,125 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
               </div>
             </div>
 
+            {/* Mandatory Camera Verification Card */}
+            <div
+              data-testid="mandatory-camera-gate"
+              className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Camera className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+                  <span className="text-sm font-bold text-slate-900">
+                    Verifikasi Kamera Wajib
+                  </span>
+                </div>
+                <StatusBadge
+                  tone={
+                    cameraState === 'active'
+                      ? 'green'
+                      : cameraState === 'error'
+                        ? 'red'
+                        : cameraState === 'requesting'
+                          ? 'blue'
+                          : 'yellow'
+                  }
+                  label={
+                    cameraState === 'active'
+                      ? 'Kamera Aktif'
+                      : cameraState === 'error'
+                        ? 'Kamera Wajib Aktif'
+                        : cameraState === 'requesting'
+                          ? 'Memeriksa...'
+                          : 'Belum Diaktifkan'
+                  }
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5 items-center">
+                <div className="sm:col-span-5 overflow-hidden rounded-lg bg-slate-900 aspect-video flex items-center justify-center border border-slate-300">
+                  {cameraState === 'active' ? (
+                    <video
+                      ref={previewVideoRef}
+                      data-testid="login-camera-preview"
+                      autoPlay
+                      muted
+                      playsInline
+                      className="h-full w-full object-cover scale-x-[-1]"
+                    />
+                  ) : (
+                    <div className="px-3 text-center text-xs text-slate-300 space-y-1">
+                      <VideoOff className="h-6 w-6 mx-auto text-slate-400" aria-hidden="true" />
+                      <p>Kamera belum aktif</p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="sm:col-span-7 space-y-2.5 text-xs text-slate-600">
+                  <p className="leading-relaxed">
+                    Ujian menerapkan pengamanan ketat: <strong>kamera wajib menyala</strong>,
+                    layar otomatis menjadi <strong>layar penuh</strong>, keluar aplikasi atau
+                    membuka aplikasi lain memicu <strong>alarm sangat keras</strong>, dengan{' '}
+                    <strong>dispensasi maksimal 3x keluar</strong> (terkirim otomatis jika &gt; 3x).
+                  </p>
+                  {cameraErrorMsg && (
+                    <p
+                      data-testid="camera-gate-error"
+                      className="font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2"
+                    >
+                      {cameraErrorMsg}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="activate-camera-btn"
+                      onClick={() => void requestCameraAccess()}
+                      disabled={cameraState === 'requesting'}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
+                        cameraState === 'active'
+                          ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                          : 'bg-[#047857] text-white hover:bg-[#065f46]'
+                      }`}
+                    >
+                      {cameraState === 'active' ? (
+                        <>
+                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Kamera Siap Digunakan</span>
+                        </>
+                      ) : (
+                        <>
+                          <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            {cameraState === 'requesting'
+                              ? 'Meminta Izin Kamera...'
+                              : 'Aktifkan Kamera'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                      <Maximize2 className="h-3 w-3" aria-hidden="true" />
+                      Mode Layar Penuh Otomatis
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                      <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                      Anti-Pindah Aplikasi
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <button
               type="submit"
-              disabled={activeSchedules.length === 0}
+              data-testid="student-start-exam-btn"
+              disabled={activeSchedules.length === 0 || submitting}
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#047857] py-3 text-sm font-semibold text-white shadow-sm hover:bg-[#065f46] disabled:bg-slate-300 disabled:cursor-not-allowed transition-colors min-h-[48px]"
             >
               <UserCheck className="h-4 w-4" aria-hidden="true" />
-              <span>Lanjutkan</span>
+              <span>
+                {submitting ? 'Memverifikasi Kamera & Membuka Ujian...' : 'Lanjutkan'}
+              </span>
             </button>
           </form>
         </section>

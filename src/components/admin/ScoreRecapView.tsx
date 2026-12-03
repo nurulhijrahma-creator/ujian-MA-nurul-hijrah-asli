@@ -291,7 +291,7 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
                       <td className="py-3 px-3 font-mono font-extrabold text-base tabular-nums text-slate-900">
                         {s.nilaiAkhir}
                       </td>
-                      <td className="py-3 px-3">
+                      <td className="py-3 px-3 space-y-1">
                         {s.perluKoreksiEsai ? (
                           <StatusBadge tone="blue" label="Perlu Koreksi Esai" />
                         ) : (
@@ -299,6 +299,14 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
                             tone={tuntas ? 'green' : 'red'}
                             label={tuntas ? `Tuntas (≥${kkm})` : `Remedial (<${kkm})`}
                           />
+                        )}
+                        {s.status === 'Dikeluarkan' && (
+                          <div>
+                            <StatusBadge
+                              tone="red"
+                              label={`Auto-Submit (${s.tabViolations}x Pelanggaran)`}
+                            />
+                          </div>
                         )}
                       </td>
                       <td className="py-3 px-3 text-right no-print">

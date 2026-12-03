@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveLeaveReason, shouldSoundExamAlarm, type ExamActivitySnapshot } from './examAlarm.ts';
+import {
+  evaluatePresenceTransition,
+  getEffectiveViolationLimit,
+  resolveLeaveReason,
+  shouldAutoSubmitForViolation,
+  shouldSoundExamAlarm,
+  type ExamActivitySnapshot,
+} from './examAlarm.ts';
 
 function makeSnapshot(overrides: Partial<ExamActivitySnapshot> = {}): ExamActivitySnapshot {
   return {
@@ -71,4 +78,59 @@ test('alarm never turns ON once exam is finished or locked', () => {
     shouldSoundExamAlarm(makeSnapshot({ examStatus: 'Dikeluarkan', isHidden: true, hasFocus: false })),
     false
   );
+});
+
+test('auto-submit triggers strictly when violations exceed 3x dispensasi (> 3x)', () => {
+  assert.equal(getEffectiveViolationLimit(0), 3);
+  assert.equal(getEffectiveViolationLimit(1), 3);
+  assert.equal(getEffectiveViolationLimit(2), 3);
+  assert.equal(getEffectiveViolationLimit(undefined), 3);
+  assert.equal(getEffectiveViolationLimit(3), 3);
+  assert.equal(getEffectiveViolationLimit(5), 5);
+
+  assert.equal(shouldAutoSubmitForViolation(1, 3), false);
+  assert.equal(shouldAutoSubmitForViolation(2, 3), false);
+  assert.equal(shouldAutoSubmitForViolation(3, 3), false);
+  assert.equal(shouldAutoSubmitForViolation(3, 1), false);
+  assert.equal(shouldAutoSubmitForViolation(4, 3), true);
+  assert.equal(shouldAutoSubmitForViolation(4, 0), true);
+  assert.equal(shouldAutoSubmitForViolation(4, 2), true);
+});
+
+test('evaluatePresenceTransition deduplicates simultaneous away events and counts distinct return->exit cycles', () => {
+  // First blur -> counts 1
+  const t1 = evaluatePresenceTransition({
+    wasAway: false,
+    snapshot: makeSnapshot({ hasFocus: false }),
+  });
+  assert.equal(t1.shouldAlarm, true);
+  assert.equal(t1.nextWasAway, true);
+  assert.equal(t1.shouldRecordViolation, true);
+
+  // Immediate visibilitychange while already away -> keeps alarm ON, does NOT double count
+  const t2 = evaluatePresenceTransition({
+    wasAway: t1.nextWasAway,
+    snapshot: makeSnapshot({ hasFocus: false, isHidden: true }),
+  });
+  assert.equal(t2.shouldAlarm, true);
+  assert.equal(t2.nextWasAway, true);
+  assert.equal(t2.shouldRecordViolation, false);
+
+  // Return to exam -> turns alarm OFF, resets wasAway
+  const t3 = evaluatePresenceTransition({
+    wasAway: t2.nextWasAway,
+    snapshot: makeSnapshot({ hasFocus: true, isHidden: false }),
+  });
+  assert.equal(t3.shouldAlarm, false);
+  assert.equal(t3.nextWasAway, false);
+  assert.equal(t3.shouldRecordViolation, false);
+
+  // Second exit immediately after return -> counts violation #2
+  const t4 = evaluatePresenceTransition({
+    wasAway: t3.nextWasAway,
+    snapshot: makeSnapshot({ hasFocus: false }),
+  });
+  assert.equal(t4.shouldAlarm, true);
+  assert.equal(t4.nextWasAway, true);
+  assert.equal(t4.shouldRecordViolation, true);
 });

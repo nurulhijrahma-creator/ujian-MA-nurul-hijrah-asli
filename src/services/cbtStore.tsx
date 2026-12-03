@@ -390,82 +390,134 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             errorMessage: undefined,
           }));
 
+        const handleSnapshotError = (err: Error) => {
+          setDbStatus((prev) => ({
+            ...prev,
+            lastCheckedAt: Date.now(),
+            errorMessage: err.message,
+          }));
+        };
+
         const unsubs: Unsubscribe[] = [
-          onSnapshot(collection(db, COLLECTIONS.users), (snap) => {
-            const list = snap.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id));
-            setUsers(list.length > 0 ? list : SEED_USERS);
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.subjects), (snap) => {
-            setSubjects(snap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)));
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.classes), (snap) => {
-            setClasses(snap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)));
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.students), (snap) => {
-            setStudents(snap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)));
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.banks), (snap) => {
-            setBanks(snap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)));
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.schedules), (snap) => {
-            setSchedules(snap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)));
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.sessions), (snap) => {
-            setSessions(snap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)));
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.surveillance), (snap) => {
-            setSurveillance(snap.docs.map((d) => d.data() as SurveillanceMedia));
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.webrtc), (snap) => {
-            setWebrtcSignals(snap.docs.map((d) => d.data() as WebRtcSignal));
-            bumpVersion();
-          }),
-          onSnapshot(collection(db, COLLECTIONS.settings), (snap) => {
-            const sheetsDoc = snap.docs.find((d) => d.id === 'google_sheets');
-            if (sheetsDoc) {
-              setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
-            }
-            bumpVersion();
-          }),
+          onSnapshot(
+            collection(db, COLLECTIONS.users),
+            (snap) => {
+              const list = snap.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id));
+              setUsers(list.length > 0 ? list : SEED_USERS);
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.subjects),
+            (snap) => {
+              setSubjects(snap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)));
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.classes),
+            (snap) => {
+              setClasses(snap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)));
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.students),
+            (snap) => {
+              setStudents(snap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)));
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.banks),
+            (snap) => {
+              setBanks(snap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)));
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.schedules),
+            (snap) => {
+              setSchedules(snap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)));
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.sessions),
+            (snap) => {
+              setSessions(snap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)));
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.surveillance),
+            (snap) => {
+              setSurveillance(snap.docs.map((d) => d.data() as SurveillanceMedia));
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.webrtc),
+            (snap) => {
+              setWebrtcSignals(snap.docs.map((d) => d.data() as WebRtcSignal));
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
+            collection(db, COLLECTIONS.settings),
+            (snap) => {
+              const sheetsDoc = snap.docs.find((d) => d.id === 'google_sheets');
+              if (sheetsDoc) {
+                setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
+              }
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
           // Centralized Firestore onSnapshot listener for instant cross-client global broadcasts
-          onSnapshot(doc(db, COLLECTIONS.settings, GLOBAL_BROADCAST_DOC_ID), (snap) => {
-            if (!snap.exists()) return;
-            const data = snap.data() as Partial<GlobalSyncBroadcast>;
-            const rev =
-              typeof data.revision === 'number' ? data.revision : Number(data.updatedAt ?? 0);
-            const broadcast: GlobalSyncBroadcast = {
-              id: GLOBAL_BROADCAST_DOC_ID,
-              revision: rev,
-              eventType: (data.eventType as GlobalSyncEventType) ?? 'manual_sync',
-              summary:
-                typeof data.summary === 'string' && data.summary.trim()
-                  ? data.summary
-                  : 'Pembaruan sistem real-time diterima',
-              updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Date.now(),
-              ...(typeof data.actorName === 'string' ? { actorName: data.actorName } : {}),
-            };
-            if (rev > 0 && rev !== lastSeenBroadcastRevRef.current) {
-              lastSeenBroadcastRevRef.current = rev;
-              setGlobalBroadcast(broadcast);
-              setDbStatus((prev) => ({
-                ...prev,
-                mode: 'firebase',
-                label: 'Mode Online (Firebase Firestore)',
-                lastCheckedAt: Date.now(),
-                syncVersion: prev.syncVersion + 1,
-                lastBroadcast: broadcast,
-              }));
-              notifyBroadcast();
-            }
-          }),
+          onSnapshot(
+            doc(db, COLLECTIONS.settings, GLOBAL_BROADCAST_DOC_ID),
+            (snap) => {
+              if (!snap.exists()) return;
+              const data = snap.data() as Partial<GlobalSyncBroadcast>;
+              const rev =
+                typeof data.revision === 'number' ? data.revision : Number(data.updatedAt ?? 0);
+              const broadcast: GlobalSyncBroadcast = {
+                id: GLOBAL_BROADCAST_DOC_ID,
+                revision: rev,
+                eventType: (data.eventType as GlobalSyncEventType) ?? 'manual_sync',
+                summary:
+                  typeof data.summary === 'string' && data.summary.trim()
+                    ? data.summary
+                    : 'Pembaruan sistem real-time diterima',
+                updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Date.now(),
+                ...(typeof data.actorName === 'string' ? { actorName: data.actorName } : {}),
+              };
+              if (rev > 0 && rev !== lastSeenBroadcastRevRef.current) {
+                lastSeenBroadcastRevRef.current = rev;
+                setGlobalBroadcast(broadcast);
+                setDbStatus((prev) => ({
+                  ...prev,
+                  mode: 'firebase',
+                  label: 'Mode Online (Firebase Firestore)',
+                  lastCheckedAt: Date.now(),
+                  syncVersion: prev.syncVersion + 1,
+                  lastBroadcast: broadcast,
+                }));
+                notifyBroadcast();
+              }
+            },
+            handleSnapshotError
+          ),
         ];
 
         unsubsRef.current = unsubs;
@@ -660,7 +712,6 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (document.visibilityState === 'visible') {
         if (firestoreRef.current) {
           void flushPendingOps();
-          void refreshFromServer();
         } else {
           applyLocalFromStorage();
         }
@@ -894,8 +945,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('students', next);
       setStudents(next);
       await persistDoc(COLLECTIONS.students, stu.id, stu);
+      void broadcastGlobalUpdate('settings_update', `Data peserta "${stu.nama}" diperbarui`);
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const deleteStudent = useCallback(
@@ -904,8 +956,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('students', next);
       setStudents(next);
       await removeDoc(COLLECTIONS.students, id);
+      void broadcastGlobalUpdate('settings_update', 'Data peserta ujian dihapus');
     },
-    [removeDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
   );
 
   const bulkImportStudents = useCallback(
@@ -929,8 +982,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           savePendingOps();
         }
       }
+      void broadcastGlobalUpdate('settings_update', `${items.length} data peserta ujian diimpor`);
     },
-    [notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
   );
 
   const upsertBank = useCallback(
@@ -988,35 +1042,70 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const upsertSession = useCallback(
     async (session: ExamSession) => {
       const prev = stateRef.current.sessions;
-      const idx = prev.findIndex((x) => x.id === session.id);
-      const next =
-        idx >= 0 ? prev.map((x) => (x.id === session.id ? session : x)) : [...prev, session];
+      const existing = prev.find((x) => x.id === session.id);
+      const next = existing
+        ? prev.map((x) => (x.id === session.id ? session : x))
+        : [...prev, session];
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
       await persistDoc(COLLECTIONS.sessions, session.id, session);
+      if (!existing) {
+        void broadcastGlobalUpdate(
+          'session_control',
+          `Peserta "${session.namaSiswa}" (${session.kelasNama}) memulai ujian ${session.mapelNama}`
+        );
+      } else if (existing.status !== session.status) {
+        void broadcastGlobalUpdate(
+          'session_control',
+          `Sesi "${session.namaSiswa}" berubah menjadi ${session.status}`
+        );
+      }
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const patchSession = useCallback(
     async (id: string, partial: Partial<ExamSession>) => {
       const prev = stateRef.current.sessions;
+      const target = prev.find((x) => x.id === id);
       const next = prev.map((x) => (x.id === id ? { ...x, ...partial } : x));
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
       await persistDoc(COLLECTIONS.sessions, id, { id, ...partial }, true);
+      if (partial.status && target && partial.status !== target.status) {
+        void broadcastGlobalUpdate(
+          'session_control',
+          `Status ujian "${target.namaSiswa}" diperbarui menjadi ${partial.status}`
+        );
+      } else if (
+        typeof partial.extraMinutes === 'number' &&
+        target &&
+        partial.extraMinutes !== target.extraMinutes
+      ) {
+        void broadcastGlobalUpdate(
+          'session_control',
+          `Waktu tambahan +${partial.extraMinutes} menit untuk "${target.namaSiswa}"`
+        );
+      }
     },
-    [persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const deleteSession = useCallback(
     async (id: string) => {
+      const target = stateRef.current.sessions.find((x) => x.id === id);
       const next = stateRef.current.sessions.filter((x) => x.id !== id);
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
       await removeDoc(COLLECTIONS.sessions, id);
+      void broadcastGlobalUpdate(
+        'session_control',
+        target
+          ? `Login ujian "${target.namaSiswa}" (${target.noPeserta}) di-reset`
+          : 'Sesi ujian peserta di-reset'
+      );
     },
-    [removeDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
   );
 
   const addSurveillanceMedia = useCallback(
@@ -1092,7 +1181,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: false, message: 'URL Google Apps Script belum diatur.' };
       }
 
-      const rows = (targetSessions ?? stateRef.current.sessions.filter((s) => s.status === 'Selesai')).map(
+      const rows = (
+        targetSessions ??
+        stateRef.current.sessions.filter(
+          (s) => s.status === 'Selesai' || s.status === 'Dikeluarkan'
+        )
+      ).map(
         (s) => ({
           noPeserta: s.noPeserta,
           namaSiswa: s.namaSiswa,

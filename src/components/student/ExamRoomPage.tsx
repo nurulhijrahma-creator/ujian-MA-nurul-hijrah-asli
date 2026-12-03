@@ -7,9 +7,11 @@ import {
   ChevronRight,
   Clock,
   Flag,
+  Lock,
   Maximize2,
   Send,
   ShieldAlert,
+  VideoOff,
   Volume2,
   Wifi,
   WifiOff,
@@ -26,7 +28,16 @@ import {
   createLowBandwidthRecorder,
   uploadSurveillanceBlob,
 } from '../../services/surveillanceService';
-import { resolveLeaveReason, shouldSoundExamAlarm } from '../../utils/examAlarm';
+import {
+  evaluatePresenceTransition,
+  getEffectiveViolationLimit,
+  shouldAutoSubmitForViolation,
+} from '../../utils/examAlarm';
+import {
+  classifyExamShortcut,
+  isMediaStreamActive,
+  saveActiveExamLock,
+} from '../../utils/examSecurity';
 import { calculateSessionScore, isQuestionAnswered } from '../../utils/scoring';
 import type {
   ExamSchedule,
@@ -80,6 +91,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     return initialSession;
   });
 
+  const effectiveViolationLimit = getEffectiveViolationLimit(liveSchedule.batasPelanggaranTab);
+  const fullscreenSupported =
+    typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
+
   const [currentIndex, setCurrentIndex] = useState(session.currentQuestionIndex || 0);
   const [nowTs, setNowTs] = useState(Date.now());
   const [isOnlineNet, setIsOnlineNet] = useState(
@@ -91,8 +106,15 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const [showSubmitModal, setShowSubmitModal] = useState(false);
   const [violationWarning, setViolationWarning] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
+  const [cameraInitializing, setCameraInitializing] = useState(true);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [cameraRetryTick, setCameraRetryTick] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(() =>
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
+  );
+  const [wasFullscreenEntered, setWasFullscreenEntered] = useState(() =>
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
+  );
   const [alarmActive, setAlarmActive] = useState(false);
   const [alarmTriggerCount, setAlarmTriggerCount] = useState(0);
   const [resetByProctorMsg, setResetByProctorMsg] = useState<string | null>(null);
@@ -103,7 +125,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const finishedOnceRef = useRef(false);
   const remoteSeenRef = useRef(Boolean(liveRemoteSession));
-  const wasFullscreenRef = useRef(false);
+  const wasFullscreenRef = useRef(
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
+  );
+  const wasAwayRef = useRef(false);
   const cameraPromptPendingRef = useRef(false);
   const sessionRef = useRef(session);
   sessionRef.current = session;
@@ -112,7 +137,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const orderedQuestions = useMemo(() => {
     if (!bank) return [];
     const map = new Map(bank.questions.map((q) => [q.id, q]));
-    return session.questionOrder.map((id) => map.get(id)).filter((q): q is NonNullable<typeof q> => Boolean(q));
+    return session.questionOrder
+      .map((id) => map.get(id))
+      .filter((q): q is NonNullable<typeof q> => Boolean(q));
   }, [bank, session.questionOrder]);
 
   const currentQuestion = orderedQuestions[currentIndex];
@@ -131,6 +158,30 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     const pad = (n: number) => String(n).padStart(2, '0');
     return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
   };
+
+  // Persist active exam lock so page refresh cannot escape an ongoing exam
+  useEffect(() => {
+    if (session.status === 'Mengerjakan' && !resetByProctorMsg) {
+      saveActiveExamLock({
+        sessionId: session.id,
+        scheduleId: liveSchedule.id,
+        startedAt: session.startedAt,
+      });
+    } else {
+      saveActiveExamLock(null);
+    }
+  }, [liveSchedule.id, resetByProctorMsg, session.id, session.startedAt, session.status]);
+
+  // Release fullscreen automatically once exam finishes or is locked
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) {
+      stopLoudExamAlarm();
+      setAlarmActive(false);
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    }
+  }, [resetByProctorMsg, session.status]);
 
   const persistSessionUpdate = useCallback(
     async (updated: ExamSession, partialPatch?: Partial<ExamSession>) => {
@@ -164,6 +215,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     async (finalStatus: 'Selesai' | 'Dikeluarkan' = 'Selesai', reason?: string) => {
       if (finishedOnceRef.current) return;
       finishedOnceRef.current = true;
+      stopLoudExamAlarm();
+      setAlarmActive(false);
+      saveActiveExamLock(null);
 
       const cur = sessionRef.current;
       const scores = calculateSessionScore(
@@ -186,6 +240,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         nilaiAkhir: scores.nilaiAkhir,
         perluKoreksiEsai: scores.perluKoreksiEsai,
         violationLogs: nextLogs,
+        cameraActive: false,
       };
 
       await persistSessionUpdate(finalSession, {
@@ -196,13 +251,23 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         nilaiAkhir: finalSession.nilaiAkhir,
         perluKoreksiEsai: finalSession.perluKoreksiEsai,
         violationLogs: nextLogs,
+        cameraActive: false,
       });
       if (sheetsConfig.autoSyncOnSubmit && sheetsConfig.webhookUrl) {
         void syncResultsToGoogleSheets([finalSession]);
       }
       setShowSubmitModal(false);
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
     },
-    [orderedQuestions, persistSessionUpdate, sheetsConfig.autoSyncOnSubmit, sheetsConfig.webhookUrl, syncResultsToGoogleSheets]
+    [
+      orderedQuestions,
+      persistSessionUpdate,
+      sheetsConfig.autoSyncOnSubmit,
+      sheetsConfig.webhookUrl,
+      syncResultsToGoogleSheets,
+    ]
   );
 
   // Sync admin remote actions (extraMinutes, Force Finish, Reset Login, Stopped schedule)
@@ -212,6 +277,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     }
 
     if (remoteSeenRef.current && !liveRemoteSession && session.status === 'Mengerjakan') {
+      saveActiveExamLock(null);
       try {
         localStorage.removeItem(LOCAL_DRAFT_PREFIX + session.id);
       } catch {
@@ -287,6 +353,20 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     return () => clearInterval(timer);
   }, [deadlineTs, finalizeExam, session.status]);
 
+  // Periodic live heartbeat every 20s so Live Monitoring sees online student state cleanly
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) return;
+    const hb = setInterval(() => {
+      const onlineNow = navigator.onLine && dbStatus.mode === 'firebase';
+      void patchSession(sessionRef.current.id, {
+        lastHeartbeat: Date.now(),
+        cameraActive: isMediaStreamActive(streamRef.current),
+        connectionState: onlineNow ? 'online' : 'offline',
+      });
+    }, 20_000);
+    return () => clearInterval(hb);
+  }, [dbStatus.mode, patchSession, resetByProctorMsg, session.status]);
+
   // Online / Offline connectivity listener
   useEffect(() => {
     const onOnline = () => setIsOnlineNet(true);
@@ -335,15 +415,21 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     [addSurveillanceMedia, liveSchedule.id]
   );
 
-  // Camera + WebRTC P2P + Periodic Snapshot / 360p Recorder lifecycle
+  // Mandatory Camera + WebRTC P2P + Periodic Snapshot / 360p Recorder lifecycle
   useEffect(() => {
-    if (session.status !== 'Mengerjakan' || liveSchedule.modeKamera === 'off') return;
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) return;
     let active = true;
     let snapshotTimer: ReturnType<typeof setInterval> | null = null;
     let clipTimer: ReturnType<typeof setInterval> | null = null;
+    const effectiveCamMode =
+      liveSchedule.modeKamera === 'off' ? 'snapshot' : liveSchedule.modeKamera;
 
     const startCamera = async () => {
+      setCameraInitializing(true);
+      setCameraError(null);
       if (!navigator.mediaDevices?.getUserMedia) {
+        setCameraReady(false);
+        setCameraInitializing(false);
         setCameraError('Peramban tidak mendukung akses kamera.');
         return;
       }
@@ -363,11 +449,32 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
+        if (!isMediaStreamActive(stream)) {
+          stream.getTracks().forEach((t) => t.stop());
+          setCameraReady(false);
+          setCameraInitializing(false);
+          setCameraError('Kamera tidak aktif. Aktifkan kembali kamera untuk melanjutkan ujian.');
+          return;
+        }
+
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
         }
+        stream.getVideoTracks().forEach((track) => {
+          track.onended = () => {
+            if (!active || sessionRef.current.status !== 'Mengerjakan') return;
+            setCameraReady(false);
+            setCameraError(
+              'Koneksi kamera terputus saat ujian berlangsung. Nyalakan kembali kamera untuk membuka soal.'
+            );
+            void patchSession(sessionRef.current.id, { cameraActive: false });
+          };
+        });
+
         setCameraReady(true);
+        setCameraInitializing(false);
+        setCameraError(null);
 
         // Initial small snapshot after 2.5s so live monitoring shows preview immediately
         setTimeout(() => {
@@ -406,7 +513,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         }, 180_000);
 
         // WebRTC Live P2P Offer setup if modeKamera === 'webrtc_live'
-        if (liveSchedule.modeKamera === 'webrtc_live' && typeof RTCPeerConnection !== 'undefined') {
+        if (effectiveCamMode === 'webrtc_live' && typeof RTCPeerConnection !== 'undefined') {
           const pc = new RTCPeerConnection({
             iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
           });
@@ -453,7 +560,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         }
 
         // Strict low-bitrate 360p recorder if modeKamera === 'record_360p'
-        if (liveSchedule.modeKamera === 'record_360p') {
+        if (effectiveCamMode === 'record_360p') {
           const triggerShortClip = () => {
             if (!streamRef.current) return;
             const rec = createLowBandwidthRecorder(streamRef.current, (blob) => {
@@ -493,7 +600,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         }
       } catch {
         cameraPromptPendingRef.current = false;
-        setCameraError('Kamera tidak diizinkan / tidak tersedia.');
+        setCameraReady(false);
+        setCameraInitializing(false);
+        setCameraError(
+          'Kamera wajib aktif selama ujian. Izinkan akses kamera untuk membuka kembali soal.'
+        );
       }
     };
 
@@ -506,12 +617,16 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
       peerRef.current?.close();
       streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
     };
   }, [
     addSurveillanceMedia,
+    cameraRetryTick,
     liveSchedule.id,
     liveSchedule.modeKamera,
+    patchSession,
     persistSessionUpdate,
+    resetByProctorMsg,
     session.status,
     takeAndUploadSnapshot,
     upsertWebRtcSignal,
@@ -547,23 +662,14 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     };
   }, [session.status]);
 
-  // Anti-cheat tab switch, app-switch, blur/focus & fullscreen exit detection + auto-alarm
-  useEffect(() => {
-    if (session.status !== 'Mengerjakan' || resetByProctorMsg) {
-      stopLoudExamAlarm();
-      setAlarmActive(false);
-      return;
-    }
-    let lastRecorded = 0;
+  const recordViolation = useCallback(
+    (reason: string) => {
+      if (finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') return;
 
-    const recordViolation = (reason: string) => {
       const now = Date.now();
-      if (now - lastRecorded < 2000) return;
-      lastRecorded = now;
-
       const cur = sessionRef.current;
       const nextViolations = cur.tabViolations + 1;
-      const limit = liveSchedule.batasPelanggaranTab;
+      const limit = getEffectiveViolationLimit(liveSchedule.batasPelanggaranTab);
       const immediateLogs = [...cur.violationLogs, { timestamp: now, reason }];
 
       const immediateUpdated: ExamSession = {
@@ -597,22 +703,119 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         );
       });
 
-      if (limit > 0 && nextViolations >= limit) {
+      // Strict > 3x policy: e.g. with 3x dispensasi, violation 1..3 warns, violation 4 (> 3) auto-submits
+      const remainingDispensasi = Math.max(0, limit - nextViolations);
+      if (shouldAutoSubmitForViolation(nextViolations, liveSchedule.batasPelanggaranTab)) {
         stopLoudExamAlarm();
         setAlarmActive(false);
         setViolationWarning(
-          `Batas pelanggaran (${limit}x) terlewati. Ujian Anda dikunci dan dikirim otomatis.`
+          `Pelanggaran ke-${nextViolations} melebihi batas dispensasi (${limit}x). Jawaban Anda otomatis dikumpulkan.`
         );
-        void finalizeExam('Dikeluarkan', `Melewati batas pelanggaran tab (${limit}x)`);
+        void finalizeExam(
+          'Dikeluarkan',
+          `Melewati batas dispensasi (${nextViolations}x > ${limit}x) — Auto-Submit`
+        );
+      } else if (nextViolations === limit) {
+        setViolationWarning(
+          `DISPENSASI HABIS (${nextViolations}/${limit}): ${reason}. Dispensasi keluar ${limit}x telah habis — jika melanggar 1 kali lagi (> ${limit}x), ujian otomatis terkirim!`
+        );
       } else {
         setViolationWarning(
-          `Peringatan Pelanggaran (${nextViolations}${limit > 0 ? `/${limit}` : ''}): ${reason}. Harap tetap berada di halaman ujian.`
+          `Peringatan Pelanggaran (${nextViolations}/${limit}): ${reason}. Sisa dispensasi keluar: ${remainingDispensasi}x lagi.`
         );
+      }
+    },
+    [
+      finalizeExam,
+      liveSchedule.batasPelanggaranTab,
+      persistSessionUpdate,
+      takeAndUploadSnapshot,
+    ]
+  );
+
+  // Strict browser lockdown during active exam: contextmenu, copy/cut/paste, drag, shortcuts, history back, beforeunload
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) return;
+
+    try {
+      window.history.pushState({ cbtExamLock: true }, '', window.location.href);
+    } catch {
+      // ignore history errors
+    }
+
+    const handlePopState = () => {
+      try {
+        window.history.pushState({ cbtExamLock: true }, '', window.location.href);
+      } catch {
+        // ignore
+      }
+      setViolationWarning(
+        'Navigasi Kembali dinonaktifkan selama ujian berlangsung. Selesaikan ujian untuk keluar.'
+      );
+    };
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    const blockClipboardOrMenu = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const check = classifyExamShortcut({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+      });
+      if (!check.blocked) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (check.recordViolation && check.reason) {
+        recordViolation(check.reason);
+      } else if (check.reason) {
+        setViolationWarning(check.reason);
       }
     };
 
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    document.addEventListener('contextmenu', blockClipboardOrMenu, true);
+    document.addEventListener('copy', blockClipboardOrMenu, true);
+    document.addEventListener('cut', blockClipboardOrMenu, true);
+    document.addEventListener('paste', blockClipboardOrMenu, true);
+    document.addEventListener('dragstart', blockClipboardOrMenu, true);
+    document.addEventListener('drop', blockClipboardOrMenu, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      document.removeEventListener('contextmenu', blockClipboardOrMenu, true);
+      document.removeEventListener('copy', blockClipboardOrMenu, true);
+      document.removeEventListener('cut', blockClipboardOrMenu, true);
+      document.removeEventListener('paste', blockClipboardOrMenu, true);
+      document.removeEventListener('dragstart', blockClipboardOrMenu, true);
+      document.removeEventListener('drop', blockClipboardOrMenu, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [recordViolation, resetByProctorMsg, session.status]);
+
+  // Anti-cheat tab switch, app-switch, blur/focus & fullscreen exit detection + auto-alarm
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) {
+      wasAwayRef.current = false;
+      stopLoudExamAlarm();
+      setAlarmActive(false);
+      return;
+    }
+
     const syncAlarmWithActivity = (hasFocusOverride?: boolean) => {
-      if (cameraPromptPendingRef.current) return;
+      if (cameraPromptPendingRef.current || finishedOnceRef.current) return;
       const fs = Boolean(document.fullscreenElement);
       const snapshot = {
         examStatus: sessionRef.current.status,
@@ -623,12 +826,19 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         isFullscreen: fs,
       };
 
-      if (shouldSoundExamAlarm(snapshot)) {
+      const transition = evaluatePresenceTransition({
+        wasAway: wasAwayRef.current,
+        snapshot,
+      });
+      wasAwayRef.current = transition.nextWasAway;
+
+      if (transition.shouldAlarm) {
         startLoudExamAlarm();
         setAlarmActive(true);
         setAlarmTriggerCount(getExamAlarmTriggerCount());
-        const reason = resolveLeaveReason(snapshot);
-        if (reason) recordViolation(reason);
+        if (transition.shouldRecordViolation && transition.leaveReason) {
+          recordViolation(transition.leaveReason);
+        }
       } else {
         stopLoudExamAlarm();
         setAlarmActive(false);
@@ -651,6 +861,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       const fs = Boolean(document.fullscreenElement);
       if (fs) {
         wasFullscreenRef.current = true;
+        setWasFullscreenEntered(true);
       }
       setIsFullscreen(fs);
       syncAlarmWithActivity();
@@ -669,22 +880,27 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       document.removeEventListener('fullscreenchange', handleFsChange);
       stopLoudExamAlarm();
     };
-  }, [
-    finalizeExam,
-    liveSchedule.batasPelanggaranTab,
-    persistSessionUpdate,
-    resetByProctorMsg,
-    session.status,
-    takeAndUploadSnapshot,
-  ]);
+  }, [recordViolation, resetByProctorMsg, session.status]);
 
   const requestFullscreen = async () => {
+    unlockExamAlarmAudio();
     try {
-      if (!document.fullscreenElement) {
+      if (!document.fullscreenElement && document.fullscreenEnabled) {
         await document.documentElement.requestFullscreen();
+        wasFullscreenRef.current = true;
+        setWasFullscreenEntered(true);
+        setIsFullscreen(true);
+        // Clear any pending fullscreen-exit alarm state upon restore
+        if (!document.hidden && document.hasFocus()) {
+          wasAwayRef.current = false;
+          stopLoudExamAlarm();
+          setAlarmActive(false);
+        }
       }
     } catch {
-      // ignore if browser blocks fullscreen
+      setViolationWarning(
+        'Browser menolak mode layar penuh otomatis. Tekan tombol Aktifkan Layar Penuh untuk melanjutkan.'
+      );
     }
   };
 
@@ -748,22 +964,42 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
 
   if (session.status === 'Selesai' || session.status === 'Dikeluarkan') {
     const passed = session.nilaiAkhir >= liveSchedule.kkm;
+    const autoSubmitted = session.status === 'Dikeluarkan';
     return (
-      <div className="min-h-screen bg-[#f3f4f6] flex items-center justify-center p-4">
+      <div
+        data-testid="exam-completed-screen"
+        data-exam-status={session.status}
+        className="min-h-screen bg-[#f3f4f6] flex items-center justify-center p-4"
+      >
         <div className="w-full max-w-lg rounded-xl bg-white border border-slate-200 shadow-sm p-6 sm:p-8 text-center">
-          <div className="mx-auto h-14 w-14 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center">
-            {session.status === 'Selesai' ? (
-              <CheckCircle2 className="h-7 w-7" />
+          <div
+            className={`mx-auto h-14 w-14 rounded-full border flex items-center justify-center ${
+              autoSubmitted
+                ? 'bg-rose-50 border-rose-200 text-rose-600'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+            }`}
+          >
+            {autoSubmitted ? (
+              <ShieldAlert className="h-7 w-7" />
             ) : (
-              <ShieldAlert className="h-7 w-7 text-rose-600" />
+              <CheckCircle2 className="h-7 w-7" />
             )}
           </div>
           <h1 className="mt-4 text-2xl font-bold text-slate-900">
-            {session.status === 'Selesai' ? 'Ujian Telah Selesai' : 'Ujian Dikunci Pengawas'}
+            {autoSubmitted ? 'Ujian Terkirim Otomatis' : 'Ujian Telah Selesai'}
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            {session.namaSiswa} · <span className="font-mono">{session.noPeserta}</span> · {session.kelasNama}
+            {session.namaSiswa} · <span className="font-mono">{session.noPeserta}</span> ·{' '}
+            {session.kelasNama}
           </p>
+
+          {autoSubmitted && (
+            <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
+              Sesi dikumpulkan otomatis karena pelanggaran melebihi batas toleransi (
+              {session.tabViolations}x &gt; {effectiveViolationLimit}x). Jawaban terakhir Anda
+              tetap tersimpan dan dinilai.
+            </div>
+          )}
 
           <div className="mt-6 rounded-xl bg-slate-50 border border-slate-200 p-4 grid grid-cols-2 gap-4 text-left">
             <div>
@@ -797,10 +1033,16 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             </div>
           </div>
 
+          <p className="mt-4 text-xs text-slate-500">
+            Mode layar penuh dan kunci ujian telah dilepas. Anda sekarang dapat meninggalkan
+            halaman atau menggunakan aplikasi lain.
+          </p>
+
           <button
             type="button"
+            data-testid="exit-completed-exam-btn"
             onClick={onExitExam}
-            className="mt-6 w-full rounded-lg bg-[#047857] py-3 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[46px]"
+            className="mt-5 w-full rounded-lg bg-[#047857] py-3 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[46px]"
           >
             Kembali ke Halaman Utama
           </button>
@@ -813,13 +1055,17 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const answeredTotal = orderedQuestions.filter((q) =>
     isQuestionAnswered(q, session.answers[q.id])
   ).length;
+  const cameraLockBlocking = !cameraInitializing && (!cameraReady || Boolean(cameraError));
+  const fullscreenLockBlocking = fullscreenSupported && !isFullscreen;
 
   return (
     <div
       data-testid="exam-room-root"
       data-alarm-active={alarmActive ? 'true' : 'false'}
       data-alarm-count={alarmTriggerCount}
-      className="min-h-screen bg-[#f3f4f6] flex flex-col"
+      data-fullscreen-active={isFullscreen ? 'true' : 'false'}
+      data-camera-ready={cameraReady ? 'true' : 'false'}
+      className="fixed inset-0 z-50 h-screen w-screen overflow-y-auto bg-[#f3f4f6] flex flex-col select-none"
     >
       {/* Sticky Exam Header */}
       <header className="sticky top-0 z-30 bg-[#064e3b] text-white shadow-sm">
@@ -860,12 +1106,17 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               <span>{savingLabel}</span>
             </div>
 
-            {!isFullscreen && (
+            <span className="hidden lg:inline-flex items-center gap-1 rounded-lg bg-emerald-900/80 border border-emerald-400/30 px-2.5 py-1.5 text-xs font-medium text-emerald-100">
+              <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Mode Ujian Ketat</span>
+            </span>
+
+            {fullscreenSupported && !isFullscreen && (
               <button
                 type="button"
                 onClick={() => void requestFullscreen()}
                 title="Aktifkan Layar Penuh"
-                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1.5 text-xs font-medium text-white"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1.5 text-xs font-medium text-white"
               >
                 <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Layar Penuh</span>
@@ -885,8 +1136,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           <div className="flex items-center gap-2.5 font-bold">
             <Volume2 className="h-5 w-5 shrink-0 animate-bounce" aria-hidden="true" />
             <span>
-              ALARM AKTIF! Anda terdeteksi keluar atau menggunakan aplikasi lain — segera kembali
-              ke halaman ujian agar alarm mati otomatis.
+              ALARM AKTIF! Anda terdeteksi keluar, berpindah aplikasi, atau keluar layar penuh —
+              segera kembali agar alarm mati otomatis. (Pelanggaran ke-{session.tabViolations} /
+              dispensasi maks {effectiveViolationLimit}x · auto-submit jika &gt;{' '}
+              {effectiveViolationLimit}x)
             </span>
           </div>
           {wasFullscreenRef.current && !isFullscreen && (
@@ -904,6 +1157,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       {violationWarning && (
         <div
           role="alert"
+          data-testid="violation-warning-banner"
           className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs sm:text-sm text-amber-900 flex items-center justify-between gap-3"
         >
           <div className="flex items-center gap-2 font-medium">
@@ -959,7 +1213,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                   }`}
                 >
                   <Flag className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{session.answers[currentQuestion.id]?.ragu ? 'Ditandai Ragu-Ragu' : 'Tandai Ragu-Ragu'}</span>
+                  <span>
+                    {session.answers[currentQuestion.id]?.ragu
+                      ? 'Ditandai Ragu-Ragu'
+                      : 'Tandai Ragu-Ragu'}
+                  </span>
                 </button>
               </div>
 
@@ -968,6 +1226,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                   <img
                     src={currentQuestion.gambarUrl}
                     alt={`Ilustrasi soal nomor ${currentIndex + 1}`}
+                    draggable={false}
                     className="max-h-72 rounded-lg border border-slate-200 object-contain bg-slate-50 p-1"
                   />
                 )}
@@ -1077,7 +1336,8 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 {currentQuestion.tipe === 'BENAR_SALAH' && (
                   <div className="grid grid-cols-2 gap-3">
                     {(['BENAR', 'SALAH'] as const).map((choice) => {
-                      const selected = session.answers[currentQuestion.id]?.benarSalah === choice;
+                      const selected =
+                        session.answers[currentQuestion.id]?.benarSalah === choice;
                       return (
                         <button
                           key={choice}
@@ -1231,45 +1491,44 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           )}
         </section>
 
-        {/* Right Sidebar: Question Navigator + Camera Preview */}
+        {/* Right Sidebar: Mandatory Camera Preview + Question Navigator */}
         <aside className="lg:col-span-4 space-y-4">
-          {liveSchedule.modeKamera !== 'off' && (
-            <div className="rounded-xl bg-white border border-slate-200 shadow-sm p-4">
-              <div className="flex items-center justify-between gap-2 mb-2.5">
-                <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
-                  <Camera className="h-4 w-4 text-emerald-700" aria-hidden="true" />
-                  <span>Kamera Pengawas</span>
-                </div>
-                <StatusBadge
-                  tone={cameraReady ? 'green' : cameraError ? 'yellow' : 'gray'}
-                  label={
-                    cameraReady
-                      ? liveSchedule.modeKamera === 'webrtc_live'
-                        ? 'Live WebRTC'
-                        : liveSchedule.modeKamera === 'record_360p'
-                          ? '360p Hemat'
-                          : 'Snapshot Berkala'
-                      : cameraError
-                        ? 'Nonaktif'
-                        : 'Memulai...'
-                  }
-                />
+          <div className="rounded-xl bg-white border border-slate-200 shadow-sm p-4">
+            <div className="flex items-center justify-between gap-2 mb-2.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                <Camera className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+                <span>Kamera Pengawas (Wajib Aktif)</span>
               </div>
-              <div className="overflow-hidden rounded-lg bg-slate-900 aspect-video flex items-center justify-center">
-                {cameraError ? (
-                  <p className="px-3 text-center text-xs text-slate-300">{cameraError}</p>
-                ) : (
-                  <video
-                    ref={videoRef}
-                    autoPlay
-                    muted
-                    playsInline
-                    className="h-full w-full object-cover scale-x-[-1]"
-                  />
-                )}
-              </div>
+              <StatusBadge
+                tone={cameraReady ? 'green' : cameraError ? 'red' : 'blue'}
+                label={
+                  cameraReady
+                    ? liveSchedule.modeKamera === 'webrtc_live'
+                      ? 'Live WebRTC'
+                      : liveSchedule.modeKamera === 'record_360p'
+                        ? '360p Hemat'
+                        : 'Kamera Aktif'
+                    : cameraError
+                      ? 'Terputus'
+                      : 'Memulai...'
+                }
+              />
             </div>
-          )}
+            <div className="overflow-hidden rounded-lg bg-slate-900 aspect-video flex items-center justify-center">
+              {cameraError ? (
+                <p className="px-3 text-center text-xs text-rose-200">{cameraError}</p>
+              ) : (
+                <video
+                  ref={videoRef}
+                  data-testid="exam-camera-video"
+                  autoPlay
+                  muted
+                  playsInline
+                  className="h-full w-full object-cover scale-x-[-1]"
+                />
+              )}
+            </div>
+          </div>
 
           <div className="rounded-xl bg-white border border-slate-200 shadow-sm p-4 sm:p-5">
             <div className="flex items-center justify-between mb-3">
@@ -1317,20 +1576,25 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 <span className="h-3 w-3 rounded bg-amber-400" /> Ragu ({doubtfulCount})
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="h-3 w-3 rounded bg-slate-200" /> Belum ({orderedQuestions.length - answeredTotal})
+                <span className="h-3 w-3 rounded bg-slate-200" /> Belum (
+                {orderedQuestions.length - answeredTotal})
               </span>
             </div>
 
-            <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
-              <span>Pelanggaran Pindah Tab</span>
-              <span className="font-mono font-bold text-slate-900 tabular-nums">
-                {session.tabViolations}
-                {liveSchedule.batasPelanggaranTab > 0 ? ` / ${liveSchedule.batasPelanggaranTab}` : ''}
+            <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-600">
+              <span>Dispensasi Keluar Aplikasi</span>
+              <span
+                data-testid="exam-violation-counter"
+                className="font-mono font-bold text-slate-900 tabular-nums"
+              >
+                {session.tabViolations} / maks {effectiveViolationLimit} (sisa{' '}
+                {Math.max(0, effectiveViolationLimit - session.tabViolations)}x)
               </span>
             </div>
 
             <button
               type="button"
+              data-testid="finish-exam-btn"
               onClick={() => setShowSubmitModal(true)}
               className="mt-4 w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#047857] py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[44px]"
             >
@@ -1341,12 +1605,76 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         </aside>
       </main>
 
+      {/* Camera Loss Lock Overlay */}
+      {cameraLockBlocking && (
+        <div
+          data-testid="camera-required-overlay"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-2xl border border-rose-200 text-center space-y-4">
+            <div className="mx-auto h-14 w-14 rounded-full bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center">
+              <VideoOff className="h-7 w-7" aria-hidden="true" />
+            </div>
+            <h2 className="text-lg font-bold text-slate-900">Kamera Pengawas Terputus</h2>
+            <p className="text-sm text-slate-600">
+              {cameraError ??
+                'Kamera wajib tetap aktif selama ujian berlangsung. Aktifkan kamera untuk membuka kembali soal ujian.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => setCameraRetryTick((n) => n + 1)}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#047857] py-3 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[46px]"
+            >
+              <Camera className="h-4 w-4" aria-hidden="true" />
+              <span>Aktifkan Kamera Kembali</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mandatory Fullscreen Lock Overlay */}
+      {!cameraLockBlocking && fullscreenLockBlocking && (
+        <div
+          data-testid="fullscreen-lock-overlay"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/88 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-2xl border border-emerald-200 text-center space-y-4">
+            <div className="mx-auto h-14 w-14 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center">
+              <Maximize2 className="h-7 w-7" aria-hidden="true" />
+            </div>
+            <h2 className="text-lg font-bold text-slate-900">
+              {wasFullscreenEntered
+                ? 'Layar Penuh Ditutup!'
+                : 'Masuk Mode Layar Penuh Aplikasi Ujian'}
+            </h2>
+            <p className="text-sm text-slate-600">
+              {wasFullscreenEntered
+                ? 'Anda keluar dari mode layar penuh. Segera kembali ke mode layar penuh untuk mematikan alarm dan melanjutkan ujian.'
+                : 'Selama mengerjakan ujian, tampilan wajib berada dalam mode layar penuh hingga ujian selesai dikumpulkan.'}
+            </p>
+            <button
+              type="button"
+              data-testid="enter-fullscreen-btn"
+              onClick={() => void requestFullscreen()}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#047857] py-3 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[46px]"
+            >
+              <Maximize2 className="h-4 w-4" aria-hidden="true" />
+              <span>Aktifkan Layar Penuh Ujian</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {showSubmitModal && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="submit-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-4"
         >
           <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl border border-slate-200">
             <h3 id="submit-modal-title" className="text-lg font-bold text-slate-900">
@@ -1354,12 +1682,14 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             </h3>
             <p className="mt-2 text-sm text-slate-600">
               Pastikan semua jawaban sudah diperiksa. Setelah dikirim, Anda tidak dapat mengubah
-              jawaban kembali.
+              jawaban kembali dan mode layar penuh akan dibuka.
             </p>
             <div className="mt-4 rounded-lg bg-slate-50 border border-slate-200 p-3.5 text-sm space-y-1">
               <div className="flex justify-between">
                 <span className="text-slate-600">Dijawab:</span>
-                <strong className="tabular-nums">{answeredTotal} dari {orderedQuestions.length} soal</strong>
+                <strong className="tabular-nums">
+                  {answeredTotal} dari {orderedQuestions.length} soal
+                </strong>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-600">Ditandai Ragu-Ragu:</span>
@@ -1376,6 +1706,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="confirm-submit-exam-btn"
                 onClick={() => void finalizeExam('Selesai')}
                 className="flex-1 rounded-lg bg-[#047857] py-2.5 text-sm font-semibold text-white hover:bg-[#065f46]"
               >

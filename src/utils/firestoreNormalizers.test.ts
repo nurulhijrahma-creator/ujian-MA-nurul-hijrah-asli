@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeSchedule, normalizeSession } from './firestoreNormalizers';
+import { normalizeBank, normalizeSchedule, normalizeSession } from './firestoreNormalizers';
 
 test('normalizes legacy lowercase schedule status and missing fields safely', () => {
   const sch = normalizeSchedule(
@@ -34,4 +34,15 @@ test('normalizes legacy session fields without undefined values', () => {
   assert.equal(ses.tabViolations, 0);
   assert.equal(ses.answeredCount, 2);
   assert.equal(ses.extraMinutes, 10);
+});
+
+test('preserves Semua level in question bank normalization', () => {
+  const bank = normalizeBank(
+    {
+      judul: 'Bank Umum',
+      tingkat: 'Semua',
+    },
+    'bank_all'
+  );
+  assert.equal(bank.tingkat, 'Semua');
 });

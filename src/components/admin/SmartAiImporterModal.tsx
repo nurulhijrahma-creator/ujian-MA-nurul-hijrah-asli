@@ -6,11 +6,11 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  Image as ImageIcon,
   Sparkles,
   Upload,
   X,
 } from 'lucide-react';
-import * as mammoth from 'mammoth';
 import * as XLSX from 'xlsx';
 import {
   downloadQuestionTemplateCsv,
@@ -18,7 +18,13 @@ import {
   parseCsvString,
 } from '../../utils/csvAndExport';
 import {
+  extractHtmlFromDocxWithAllImages,
+  extractHtmlWithCompressedImages,
+  extractTaggedTextFromPdf,
+} from '../../utils/documentImageExtractor';
+import {
   parseDocxHtmlToQuestions,
+  parseRawTextToQuestions,
   parseRecordsToQuestions,
   smartParseWithAutoFallback,
 } from '../../utils/smartQuestionParser';
@@ -56,6 +62,25 @@ Iqlab -> Mengganti bunyi nun menjadi mim
 5. [Uraian] Jelaskan perbedaan zakat fitrah dan zakat mal!
 Kunci: Zakat fitrah ditunaikan di bulan Ramadhan berupa makanan pokok, sedangkan zakat mal atas harta yang memenuhi nisab dan haul.`;
 
+function countDetectedImages(drafts: ParsedQuestionDraft[]): {
+  stemImages: number;
+  optionImages: number;
+} {
+  let stemImages = 0;
+  let optionImages = 0;
+  for (const d of drafts) {
+    if (d.question.gambarUrl) stemImages++;
+    if (d.question.pertanyaanHtml) {
+      const inlineMatches = d.question.pertanyaanHtml.match(/<img\b/gi);
+      if (inlineMatches) stemImages += inlineMatches.length;
+    }
+    if (d.question.opsiImages) {
+      optionImages += Object.values(d.question.opsiImages).filter(Boolean).length;
+    }
+  }
+  return { stemImages, optionImages };
+}
+
 export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
   bankTitle,
   onClose,
@@ -63,26 +88,96 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
 }) => {
   const [tab, setTab] = useState<'paste' | 'file'>('paste');
   const [rawText, setRawText] = useState('');
+  const [pastedRichHtml, setPastedRichHtml] = useState<string | null>(null);
+  const [pastedClipboardImgCount, setPastedClipboardImgCount] = useState(0);
   const [optionalEndpoint, setOptionalEndpoint] = useState('');
   const [drafts, setDrafts] = useState<ParsedQuestionDraft[]>([]);
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [parseNote, setParseNote] = useState('');
+  const [saveError, setSaveError] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  const handleAnalyzeText = async () => {
-    if (!rawText.trim()) return;
+  const collectClipboardImageBlobs = (dataTransfer: DataTransfer | null): Blob[] => {
+    if (!dataTransfer) return [];
+    const blobs: Blob[] = [];
+    if (dataTransfer.files && dataTransfer.files.length > 0) {
+      for (const f of Array.from(dataTransfer.files)) {
+        if (f.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f.name)) {
+          blobs.push(f);
+        }
+      }
+    }
+    if (blobs.length === 0 && dataTransfer.items) {
+      for (const item of Array.from(dataTransfer.items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) blobs.push(file);
+        }
+      }
+    }
+    return blobs;
+  };
+
+  const handlePasteAreaPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const htmlData = e.clipboardData?.getData('text/html') ?? '';
+    const clipboardBlobs = collectClipboardImageBlobs(e.clipboardData);
+    const hasRichTags = /<(?:img|table|v:imagedata)\b/i.test(htmlData);
+    if (!hasRichTags && clipboardBlobs.length === 0) {
+      return;
+    }
+
+    e.preventDefault();
+    const plainFallback = e.clipboardData?.getData('text/plain') ?? '';
+    const baseHtml =
+      htmlData.trim() ||
+      `<p>${plainFallback.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
+
     setParsing(true);
     try {
+      const { html: normalizedHtml, imageCount } = await extractHtmlWithCompressedImages(
+        baseHtml,
+        clipboardBlobs
+      );
+      setPastedRichHtml(normalizedHtml);
+      setPastedClipboardImgCount(imageCount);
+      setRawText((prev) => {
+        const prefix = prev.trim() ? `${prev.trim()}\n\n` : '';
+        const displayChunk =
+          plainFallback.trim() ||
+          (imageCount > 0 ? `[${imageCount} gambar tempelan siap dianalisis]` : '');
+        return `${prefix}${displayChunk}`.trim();
+      });
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const handleAnalyzeText = async () => {
+    if (!rawText.trim() && !pastedRichHtml) return;
+    setParsing(true);
+    setSaveError('');
+    try {
+      if (pastedRichHtml) {
+        const parsed = parseDocxHtmlToQuestions(pastedRichHtml);
+        const { stemImages, optionImages } = countDetectedImages(parsed);
+        setDrafts(parsed);
+        setParseNote(
+          `Berhasil menganalisis teks & HTML clipboard: ${parsed.length} soal (${stemImages} gambar soal, ${optionImages} gambar jawaban terdeteksi).`
+        );
+        return;
+      }
+
       const { drafts: parsed, engineUsed } = await smartParseWithAutoFallback(
         rawText,
         optionalEndpoint.trim() || undefined
       );
+      const { stemImages, optionImages } = countDetectedImages(parsed);
       setDrafts(parsed);
       setParseNote(
         engineUsed === 'remote-ai-fallback-local'
           ? 'Endpoint eksternal tidak merespons — otomatis dialihkan ke Hybrid Local Smart Parser (0 error).'
-          : `Berhasil mengekstrak ${parsed.length} butir soal secara instan di browser (100% gratis tanpa kuota API).`
+          : `Berhasil mengekstrak ${parsed.length} butir soal secara instan di browser (${stemImages} gambar soal, ${optionImages} gambar jawaban).`
       );
     } finally {
       setParsing(false);
@@ -94,40 +189,62 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
     if (!file) return;
     setParsing(true);
     setParseNote('');
+    setSaveError('');
 
     try {
       const lower = file.name.toLowerCase();
       if (lower.endsWith('.docx')) {
         const arrayBuffer = await file.arrayBuffer();
-        const result = await mammoth.convertToHtml(
-          { arrayBuffer },
-          {
-            convertImage: mammoth.images.imgElement((image) =>
-              image.read('base64').then((imageBuffer) => ({
-                src: `data:${image.contentType};base64,${imageBuffer}`,
-              }))
-            ),
-          }
+        const { html, extractedImageCount, skippedMetafileCount } =
+          await extractHtmlFromDocxWithAllImages(arrayBuffer);
+        const parsed = parseDocxHtmlToQuestions(html);
+        const { stemImages, optionImages } = countDetectedImages(parsed);
+        setDrafts(parsed);
+        const metaNote =
+          skippedMetafileCount > 0
+            ? ` (${skippedMetafileCount} objek WMF/EMF lama dilewati — konversi ke PNG/JPG jika diperlukan)`
+            : '';
+        setParseNote(
+          `File Word "${file.name}" berhasil dibaca: ${parsed.length} soal, ${stemImages} gambar soal & ${optionImages} gambar opsi jawaban terpasang (total ${extractedImageCount} media terdeteksi).${metaNote}`
         );
-        const parsed = parseDocxHtmlToQuestions(result.value);
+      } else if (lower.endsWith('.pdf')) {
+        const arrayBuffer = await file.arrayBuffer();
+        const { taggedText, embeddedImages } = await extractTaggedTextFromPdf(arrayBuffer);
+        const parsed = parseRawTextToQuestions(taggedText, embeddedImages);
+        const { stemImages, optionImages } = countDetectedImages(parsed);
         setDrafts(parsed);
         setParseNote(
-          `File Word "${file.name}" berhasil dibaca (${parsed.length} soal, termasuk tabel & gambar tertanam).`
+          `File PDF "${file.name}" berhasil diproses: ${parsed.length} soal (${stemImages} gambar soal, ${optionImages} gambar jawaban terdeteksi).`
+        );
+      } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+        const rawHtml = await file.text();
+        const { html } = await extractHtmlWithCompressedImages(rawHtml);
+        const parsed = parseDocxHtmlToQuestions(html);
+        const { stemImages, optionImages } = countDetectedImages(parsed);
+        setDrafts(parsed);
+        setParseNote(
+          `File HTML "${file.name}" berhasil diproses: ${parsed.length} soal (${stemImages} gambar soal, ${optionImages} gambar jawaban).`
         );
       } else if (lower.endsWith('.csv')) {
         const text = await file.text();
         const rows = parseCsvString(text);
         const parsed = parseRecordsToQuestions(rows);
+        const { stemImages, optionImages } = countDetectedImages(parsed);
         setDrafts(parsed);
-        setParseNote(`File CSV "${file.name}" berhasil diproses (${parsed.length} soal).`);
+        setParseNote(
+          `File CSV "${file.name}" berhasil diproses (${parsed.length} soal, ${stemImages + optionImages} gambar).`
+        );
       } else if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
         const buf = await file.arrayBuffer();
         const wb = XLSX.read(buf, { type: 'array' });
         const ws = wb.Sheets[wb.SheetNames[0]];
         const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
         const parsed = parseRecordsToQuestions(rows);
+        const { stemImages, optionImages } = countDetectedImages(parsed);
         setDrafts(parsed);
-        setParseNote(`File Excel "${file.name}" berhasil diproses (${parsed.length} soal).`);
+        setParseNote(
+          `File Excel "${file.name}" berhasil diproses (${parsed.length} soal, ${stemImages + optionImages} gambar).`
+        );
       } else {
         const text = await file.text();
         const { drafts: parsed } = await smartParseWithAutoFallback(text);
@@ -197,9 +314,12 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
   const handleSaveAll = async () => {
     if (drafts.length === 0) return;
     setSaving(true);
+    setSaveError('');
     try {
       await onSaveQuestions(drafts.map((d) => d.question));
       onClose();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Gagal menyimpan soal ke bank.');
     } finally {
       setSaving(false);
     }
@@ -225,7 +345,7 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                 Smart AI Question Importer — {bankTitle}
               </h2>
               <p className="text-xs text-emerald-100 truncate">
-                Hybrid Local NLP Parser · Gratis Tanpa Batas Kuota · Word (.docx), CSV, Excel &amp; Smart Paste
+                Hybrid Local NLP Parser · Word (.docx), PDF (.pdf), HTML, Excel, CSV &amp; Smart Paste Gambar
               </p>
             </div>
           </div>
@@ -282,7 +402,7 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
               }`}
             >
               <ClipboardPaste className="h-4 w-4" aria-hidden="true" />
-              <span>Smart Paste (Copy-Paste Bebas)</span>
+              <span>Smart Paste (Teks &amp; Gambar Clipboard)</span>
             </button>
             <button
               type="button"
@@ -294,7 +414,7 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
               }`}
             >
               <Upload className="h-4 w-4" aria-hidden="true" />
-              <span>Upload Word (.docx) / CSV / Excel</span>
+              <span>Upload Word (.docx) / PDF / Excel / CSV</span>
             </button>
           </div>
 
@@ -302,22 +422,52 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label htmlFor="smart-paste-area" className="text-xs font-semibold text-slate-700">
-                  Tempel teks soal dari Microsoft Word, PDF, Google Docs, atau WhatsApp:
+                  Tempel teks atau salinan langsung dari Microsoft Word / Google Docs / Web (mendukung gambar &amp; tabel):
                 </label>
                 <button
                   type="button"
-                  onClick={() => setRawText(SAMPLE_PASTE)}
+                  onClick={() => {
+                    setPastedRichHtml(null);
+                    setPastedClipboardImgCount(0);
+                    setRawText(SAMPLE_PASTE);
+                  }}
                   className="text-xs font-semibold text-[#047857] hover:underline"
                 >
                   Isi Contoh Teks Campuran
                 </button>
               </div>
+              {pastedRichHtml && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                  <span className="inline-flex items-center gap-1.5 font-semibold">
+                    <ImageIcon className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                    Clipboard HTML terdeteksi ({pastedClipboardImgCount} gambar soal/opsi siap diparsing).
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPastedRichHtml(null);
+                      setPastedClipboardImgCount(0);
+                    }}
+                    className="font-semibold text-rose-700 hover:underline"
+                  >
+                    Mode Teks Biasa
+                  </button>
+                </div>
+              )}
               <textarea
                 id="smart-paste-area"
                 rows={7}
                 value={rawText}
-                onChange={(e) => setRawText(e.target.value)}
-                placeholder="Contoh: 1. Pertanyaan... A. Opsi 1  B. Opsi 2* ... Kunci: B (atau blok Kunci Jawaban di bagian bawah)"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setRawText(val);
+                  if (!val.trim()) {
+                    setPastedRichHtml(null);
+                    setPastedClipboardImgCount(0);
+                  }
+                }}
+                onPaste={(e) => void handlePasteAreaPaste(e)}
+                placeholder="Contoh: 1. Pertanyaan... A. Opsi 1  B. Opsi 2* ... Kunci: B (atau copy-paste langsung dari Word termasuk gambarnya)"
                 className="w-full rounded-xl border border-slate-300 bg-slate-50/50 p-3.5 text-sm font-mono text-slate-900 focus:border-[#047857] focus:bg-white focus:outline-none"
               />
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -330,7 +480,7 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                 />
                 <button
                   type="button"
-                  disabled={parsing || !rawText.trim()}
+                  disabled={parsing || (!rawText.trim() && !pastedRichHtml)}
                   onClick={() => void handleAnalyzeText()}
                   className="inline-flex items-center gap-2 rounded-lg bg-[#047857] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] disabled:bg-slate-300"
                 >
@@ -343,16 +493,18 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
             <div className="rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-8 text-center">
               <FileText className="mx-auto h-10 w-10 text-emerald-700" aria-hidden="true" />
               <p className="mt-2 text-sm font-bold text-slate-900">
-                Pilih File Word (.docx), Spreadsheet (.xlsx), atau CSV (.csv)
+                Pilih File Word (.docx), PDF (.pdf), HTML, Excel (.xlsx), atau CSV
               </p>
-              <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
-                Mendukung pembacaan teks bernomor, tabel soal di Word, teks berwarna hijau/tanda
-                bintang untuk kunci jawaban, serta gambar yang tertanam di dokumen Word.
+              <p className="mt-1 text-xs text-slate-500 max-w-lg mx-auto">
+                Mendeteksi otomatis teks bernomor, tabel soal, kunci jawaban (bintang/hijau/daftar kunci),
+                serta seluruh gambar tertanam baik pada pertanyaan maupun pilihan jawaban A–E.
               </p>
               <input
                 ref={fileRef}
                 type="file"
-                accept=".docx,.csv,.xlsx,.xls,.txt"
+                aria-label="Upload file dokumen soal"
+                data-testid="smart-importer-file-input"
+                accept=".docx,.pdf,.html,.htm,.csv,.xlsx,.xls,.txt"
                 className="hidden"
                 onChange={handleFileUpload}
               />
@@ -369,8 +521,20 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
           )}
 
           {parseNote && (
-            <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-2.5 text-xs font-medium text-sky-900">
+            <div
+              data-testid="smart-importer-parse-note"
+              className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-2.5 text-xs font-medium text-sky-900"
+            >
               {parseNote}
+            </div>
+          )}
+
+          {saveError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800"
+            >
+              {saveError}
             </div>
           )}
 
@@ -396,6 +560,7 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                   return (
                     <div
                       key={d.tempId}
+                      data-testid={`importer-draft-card-${idx + 1}`}
                       className={`rounded-xl border p-4 ${
                         isValid
                           ? 'border-emerald-200 bg-emerald-50/30'
@@ -438,7 +603,7 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                         />
                       </div>
 
-                      {(q.tipe === 'PG' || q.tipe === 'PG_KOMPLEKS') && q.opsi && (
+                      {(q.tipe === 'PG' || q.tipe === 'PG_KOMPLEKS') && (q.opsi || q.opsiImages) && (
                         <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
                           {(['A', 'B', 'C', 'D', 'E'] as OptionLetter[])
                             .filter((l) => Boolean(q.opsi?.[l] || q.opsiImages?.[l]))
@@ -447,6 +612,7 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                                 q.tipe === 'PG'
                                   ? q.kunciPG === letter
                                   : q.kunciKompleks?.includes(letter);
+                              const optImg = q.opsiImages?.[letter];
                               return (
                                 <button
                                   key={letter}
@@ -456,14 +622,24 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                                     if (q.tipe === 'PG') quickFixPGKey(d.tempId, letter);
                                     else quickFixPGKompleksToggle(d.tempId, letter);
                                   }}
-                                  className={`text-left rounded-lg border px-2.5 py-1.5 transition-colors ${
+                                  className={`text-left rounded-lg border px-2.5 py-1.5 transition-colors space-y-1.5 ${
                                     isKey
                                       ? 'bg-emerald-600 text-white border-emerald-700 font-semibold'
                                       : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-400'
                                   }`}
                                 >
-                                  <span className="font-bold mr-1.5">{letter}.</span>
-                                  {q.opsi?.[letter]}
+                                  <div className="flex items-start gap-1">
+                                    <span className="font-bold shrink-0">{letter}.</span>
+                                    <span>{q.opsi?.[letter]}</span>
+                                  </div>
+                                  {optImg && (
+                                    <img
+                                      src={optImg}
+                                      alt={`Gambar opsi ${letter}`}
+                                      referrerPolicy="no-referrer"
+                                      className="max-h-24 rounded border border-slate-200 bg-white p-0.5 object-contain"
+                                    />
+                                  )}
                                 </button>
                               );
                             })}

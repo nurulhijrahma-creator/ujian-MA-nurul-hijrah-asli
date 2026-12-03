@@ -214,20 +214,56 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
   const handleSaveImportedQuestions = async (imported: QuestionItem[]) => {
     if (!activeBank) return;
     const sanitized = imported.map((q) => sanitizeQuestionItem(q));
-    await upsertBank({
+    const updatedBank: QuestionBank = {
       ...activeBank,
       questions: [...activeBank.questions, ...sanitized],
       updatedAt: Date.now(),
-    });
+    };
+    if (estimateJsonBytes(updatedBank) > 950_000) {
+      throw new Error(
+        'Total ukuran soal beserta gambar melebihi batas 950 KB per bank soal Firestore. Kurangi jumlah soal bergambar sekaligus atau buat bank soal baru.'
+      );
+    }
+    await upsertBank(updatedBank);
   };
 
-  const handleOptionImageUpload = async (letter: OptionLetter, file: File) => {
+  const handleOptionImageUpload = async (letter: OptionLetter, file: Blob) => {
     setFormError('');
     try {
       const { dataUrl } = await compressImageFileToDataUrl(file, 420, 0.72);
       setOpsiImages((prev) => ({ ...prev, [letter]: dataUrl }));
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Gagal mengunggah gambar opsi.');
+    }
+  };
+
+  const handleOptionPaste = (
+    letter: OptionLetter,
+    e: React.ClipboardEvent<HTMLInputElement>
+  ) => {
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      const imgFile = Array.from(files).find(
+        (f) => f.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f.name)
+      );
+      if (imgFile) {
+        e.preventDefault();
+        void handleOptionImageUpload(letter, imgFile);
+        return;
+      }
+    }
+    const items = e.clipboardData?.items;
+    if (items) {
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const blob = item.getAsFile();
+          if (blob) {
+            e.preventDefault();
+            void handleOptionImageUpload(letter, blob);
+            return;
+          }
+        }
+      }
     }
   };
 
@@ -734,7 +770,8 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
                                   onChange={(e) =>
                                     setOpsiMap((prev) => ({ ...prev, [letter]: e.target.value }))
                                   }
-                                  placeholder={`Tulis pilihan ${letter}${
+                                  onPaste={(e) => handleOptionPaste(letter, e)}
+                                  placeholder={`Tulis pilihan ${letter} atau tempel (paste) gambar${
                                     letter === 'E' ? ' (opsional)' : ''
                                   }`}
                                   className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
@@ -744,7 +781,7 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
                                     optionFileInputsRef.current[letter] = el;
                                   }}
                                   type="file"
-                                  accept="image/png,image/jpeg,image/webp,image/gif"
+                                  accept="image/*"
                                   className="hidden"
                                   onChange={(e) => {
                                     const file = e.target.files?.[0];

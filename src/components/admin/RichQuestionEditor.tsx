@@ -23,6 +23,7 @@ import {
   isSafeMediaUrl,
   sanitizeRichHtml,
 } from '../../utils/richContent';
+import { extractHtmlWithCompressedImages } from '../../utils/documentImageExtractor';
 
 interface RichQuestionEditorProps {
   htmlValue: string;
@@ -159,12 +160,54 @@ export const RichQuestionEditor: React.FC<RichQuestionEditorProps> = ({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
-    const htmlData = e.clipboardData?.getData('text/html');
-    if (htmlData && htmlData.trim()) {
-      e.preventDefault();
-      const sanitized = sanitizeRichHtml(htmlData);
-      insertHtmlAtCursor(sanitized);
+    const htmlData = e.clipboardData?.getData('text/html') ?? '';
+    const clipboardBlobs: Blob[] = [];
+    if (e.clipboardData?.files?.length) {
+      for (const f of Array.from(e.clipboardData.files)) {
+        if (f.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f.name)) {
+          clipboardBlobs.push(f);
+        }
+      }
     }
+    if (clipboardBlobs.length === 0 && e.clipboardData?.items) {
+      for (const item of Array.from(e.clipboardData.items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) clipboardBlobs.push(file);
+        }
+      }
+    }
+
+    if (!htmlData.trim() && clipboardBlobs.length === 0) return;
+
+    e.preventDefault();
+    void (async () => {
+      setUploadingImg(true);
+      try {
+        if (htmlData.trim()) {
+          const { html: resolvedHtml, imageCount } = await extractHtmlWithCompressedImages(
+            htmlData,
+            clipboardBlobs
+          );
+          const sanitized = sanitizeRichHtml(resolvedHtml);
+          if (sanitized) insertHtmlAtCursor(sanitized);
+          if (imageCount > 0) {
+            setImageNotice(`${imageCount} gambar dari clipboard berhasil ditempel & dikompresi.`);
+          }
+        } else {
+          for (const blob of clipboardBlobs) {
+            const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(blob, 720, 0.74);
+            insertHtmlAtCursor(`<p><img src="${dataUrl}" alt="Gambar tempelan" /></p>`);
+            const kb = Math.max(1, Math.round(sizeBytes / 1024));
+            setImageNotice(`Gambar dari clipboard berhasil ditempel (${kb} KB terkompresi).`);
+          }
+        }
+      } catch (err) {
+        setImageNotice(err instanceof Error ? err.message : 'Gagal menempel gambar dari clipboard.');
+      } finally {
+        setUploadingImg(false);
+      }
+    })();
   };
 
   const handleUploadImage = async (
@@ -483,7 +526,7 @@ export const RichQuestionEditor: React.FC<RichQuestionEditorProps> = ({
               <input
                 ref={mainImgInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
+                accept="image/*"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -494,7 +537,7 @@ export const RichQuestionEditor: React.FC<RichQuestionEditorProps> = ({
               <input
                 ref={inlineImgInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
+                accept="image/*"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];

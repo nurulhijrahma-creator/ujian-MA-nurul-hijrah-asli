@@ -53,9 +53,9 @@ export function generateQuestionAndOptionOrders(
   const optionOrders: Record<string, OptionLetter[]> = {};
 
   for (const q of selected) {
-    if ((q.tipe === 'PG' || q.tipe === 'PG_KOMPLEKS') && q.opsi) {
+    if ((q.tipe === 'PG' || q.tipe === 'PG_KOMPLEKS') && (q.opsi || q.opsiImages)) {
       const letters = (['A', 'B', 'C', 'D', 'E'] as OptionLetter[]).filter(
-        (l) => Boolean(q.opsi?.[l]?.trim())
+        (l) => Boolean(q.opsi?.[l]?.trim() || q.opsiImages?.[l])
       );
       optionOrders[q.id] = acakOpsi
         ? shuffleWithSeed(letters, `${seedKey}:opt:${q.id}`)

@@ -23,6 +23,7 @@ import {
   smartParseWithAutoFallback,
 } from '../../utils/smartQuestionParser';
 import type { OptionLetter, ParsedQuestionDraft, QuestionItem } from '../../types';
+import { RichContent } from '../common/RichContent';
 import { StatusBadge } from '../common/StatusBadge';
 
 interface SmartAiImporterModalProps {
@@ -152,6 +153,24 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
           status: 'valid',
           notes: [],
           question: { ...d.question, kunciPG: letter },
+        };
+      })
+    );
+  };
+
+  const quickFixPGKompleksToggle = (tempId: string, letter: OptionLetter) => {
+    setDrafts((prev) =>
+      prev.map((d) => {
+        if (d.tempId !== tempId) return d;
+        const current = d.question.kunciKompleks ?? [];
+        const nextKeys = current.includes(letter)
+          ? current.filter((x) => x !== letter)
+          : [...current, letter];
+        return {
+          ...d,
+          status: nextKeys.length > 0 ? 'valid' : 'needs_key',
+          notes: nextKeys.length > 0 ? [] : ['Pilih minimal 1 kunci jawaban PG Kompleks.'],
+          question: { ...d.question, kunciKompleks: nextKeys },
         };
       })
     );
@@ -408,22 +427,21 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                         </button>
                       </div>
 
-                      {q.gambarUrl && (
-                        <img
-                          src={q.gambarUrl}
-                          alt="Gambar soal hasil ekstrak"
-                          className="mt-2 max-h-36 rounded border border-slate-200 bg-white p-1"
+                      <div className="mt-2">
+                        <RichContent
+                          html={q.pertanyaanHtml}
+                          plainText={q.pertanyaan}
+                          gambarUrl={q.gambarUrl}
+                          imageAlt="Gambar soal hasil ekstrak"
+                          className="text-sm font-medium text-slate-900 leading-relaxed"
+                          imageClassName="max-h-36 rounded border border-slate-200 bg-white p-1"
                         />
-                      )}
-
-                      <p className="mt-2 text-sm font-medium text-slate-900 whitespace-pre-line">
-                        {q.pertanyaan}
-                      </p>
+                      </div>
 
                       {(q.tipe === 'PG' || q.tipe === 'PG_KOMPLEKS') && q.opsi && (
                         <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
                           {(['A', 'B', 'C', 'D', 'E'] as OptionLetter[])
-                            .filter((l) => Boolean(q.opsi?.[l]))
+                            .filter((l) => Boolean(q.opsi?.[l] || q.opsiImages?.[l]))
                             .map((letter) => {
                               const isKey =
                                 q.tipe === 'PG'
@@ -433,9 +451,10 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                                 <button
                                   key={letter}
                                   type="button"
-                                  title="Klik untuk menjadikan kunci jawaban"
+                                  title="Klik untuk menjadikan / mengubah kunci jawaban"
                                   onClick={() => {
                                     if (q.tipe === 'PG') quickFixPGKey(d.tempId, letter);
+                                    else quickFixPGKompleksToggle(d.tempId, letter);
                                   }}
                                   className={`text-left rounded-lg border px-2.5 py-1.5 transition-colors ${
                                     isKey

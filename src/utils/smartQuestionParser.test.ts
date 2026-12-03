@@ -86,3 +86,23 @@ test('flags missing answer key as needs_key in preview', () => {
   assert.equal(drafts.length, 1);
   assert.equal(drafts[0].status, 'needs_key');
 });
+
+test('preserves inline data tables inside docx questions into sanitized pertanyaanHtml', () => {
+  const html = `
+    <p>1. Perhatikan tabel nilai berikut:</p>
+    <table>
+      <tr><th>Siswa</th><th>Skor</th></tr>
+      <tr><td>Ahmad</td><td>92</td></tr>
+      <tr><td>Budi</td><td>85</td></tr>
+    </table>
+    <p>Siapakah peraih skor tertinggi?</p>
+    <p>A. Budi</p>
+    <p>B. Ahmad *</p>
+  `;
+  const drafts = parseDocxHtmlToQuestions(html);
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].question.kunciPG, 'B');
+  assert.ok(drafts[0].question.pertanyaanHtml?.includes('<table>'));
+  assert.ok(drafts[0].question.pertanyaanHtml?.includes('Ahmad'));
+  assert.ok(drafts[0].question.pertanyaan.includes('Ahmad | 92'));
+});

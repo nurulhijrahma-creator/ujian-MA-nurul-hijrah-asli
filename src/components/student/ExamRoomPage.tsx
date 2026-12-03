@@ -45,6 +45,7 @@ import type {
   OptionLetter,
   StudentAnswerValue,
 } from '../../types';
+import { RichContent } from '../common/RichContent';
 import { StatusBadge } from '../common/StatusBadge';
 
 interface ExamRoomPageProps {
@@ -141,6 +142,91 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       .map((id) => map.get(id))
       .filter((q): q is NonNullable<typeof q> => Boolean(q));
   }, [bank, session.questionOrder]);
+
+  // Real-time bank sync during active exam: include newly added questions/options or remove deleted ones immediately
+  useEffect(() => {
+    if (!bank || session.status !== 'Mengerjakan' || resetByProctorMsg) return;
+    const bankMap = new Map(bank.questions.map((q) => [q.id, q]));
+    const keptOrder = session.questionOrder.filter((id) => bankMap.has(id));
+    const maxCount = Math.min(Math.max(1, liveSchedule.jumlahSoal), bank.questions.length);
+
+    let nextOrder = keptOrder;
+    if (keptOrder.length < maxCount) {
+      const existingSet = new Set(keptOrder);
+      const missingIds = bank.questions
+        .map((q) => q.id)
+        .filter((id) => !existingSet.has(id))
+        .slice(0, maxCount - keptOrder.length);
+      if (missingIds.length > 0) {
+        nextOrder = [...keptOrder, ...missingIds];
+      }
+    }
+
+    const nextOptionOrders: Record<string, OptionLetter[]> = { ...session.optionOrders };
+    let optionOrdersChanged = false;
+    for (const qId of nextOrder) {
+      const q = bankMap.get(qId);
+      if (!q || (q.tipe !== 'PG' && q.tipe !== 'PG_KOMPLEKS')) continue;
+      const availableLetters = (['A', 'B', 'C', 'D', 'E'] as OptionLetter[]).filter((l) =>
+        Boolean(q.opsi?.[l]?.trim() || q.opsiImages?.[l])
+      );
+      const curOrder = nextOptionOrders[qId];
+      if (!curOrder) {
+        nextOptionOrders[qId] = availableLetters;
+        optionOrdersChanged = true;
+      } else {
+        const filtered = curOrder.filter((l) => availableLetters.includes(l));
+        const added = availableLetters.filter((l) => !filtered.includes(l));
+        const merged = [...filtered, ...added];
+        if (
+          merged.length !== curOrder.length ||
+          merged.some((val, idx) => val !== curOrder[idx])
+        ) {
+          nextOptionOrders[qId] = merged;
+          optionOrdersChanged = true;
+        }
+      }
+    }
+
+    const orderChanged =
+      nextOrder.length !== session.questionOrder.length ||
+      nextOrder.some((id, idx) => id !== session.questionOrder[idx]);
+
+    if (orderChanged || optionOrdersChanged) {
+      setSession((prev) => {
+        const synced: ExamSession = {
+          ...prev,
+          questionOrder: nextOrder,
+          optionOrders: nextOptionOrders,
+          totalQuestions: nextOrder.length,
+        };
+        sessionRef.current = synced;
+        try {
+          localStorage.setItem(LOCAL_DRAFT_PREFIX + synced.id, JSON.stringify(synced));
+        } catch {
+          // ignore
+        }
+        return synced;
+      });
+      void patchSession(sessionRef.current.id, {
+        questionOrder: nextOrder,
+        optionOrders: nextOptionOrders,
+        totalQuestions: nextOrder.length,
+      });
+      if (currentIndex >= nextOrder.length && nextOrder.length > 0) {
+        setCurrentIndex(nextOrder.length - 1);
+      }
+    }
+  }, [
+    bank,
+    currentIndex,
+    liveSchedule.jumlahSoal,
+    patchSession,
+    resetByProctorMsg,
+    session.optionOrders,
+    session.questionOrder,
+    session.status,
+  ]);
 
   const currentQuestion = orderedQuestions[currentIndex];
 
@@ -1189,16 +1275,16 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                     showIcon={false}
                     label={
                       currentQuestion.tipe === 'PG'
-                        ? 'Pilihan Ganda'
+                        ? 'Pilihan Ganda Biasa'
                         : currentQuestion.tipe === 'PG_KOMPLEKS'
-                          ? 'PG Kompleks'
+                          ? 'Pilihan Ganda Kompleks'
                           : currentQuestion.tipe === 'BENAR_SALAH'
-                            ? 'Benar / Salah'
+                            ? 'Benar dan Salah'
                             : currentQuestion.tipe === 'MENJODOHKAN'
                               ? 'Menjodohkan'
                               : currentQuestion.tipe === 'ISIAN'
                                 ? 'Isian Singkat'
-                                : 'Uraian'
+                                : 'Esai'
                     }
                   />
                 </div>
@@ -1222,29 +1308,28 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               </div>
 
               <div className="mt-5 space-y-5">
-                {currentQuestion.gambarUrl && (
-                  <img
-                    src={currentQuestion.gambarUrl}
-                    alt={`Ilustrasi soal nomor ${currentIndex + 1}`}
-                    draggable={false}
-                    className="max-h-72 rounded-lg border border-slate-200 object-contain bg-slate-50 p-1"
-                  />
-                )}
-
-                <p className="text-base sm:text-lg text-slate-900 leading-relaxed whitespace-pre-line font-medium">
-                  {currentQuestion.pertanyaan}
-                </p>
+                <RichContent
+                  html={currentQuestion.pertanyaanHtml}
+                  plainText={currentQuestion.pertanyaan}
+                  gambarUrl={currentQuestion.gambarUrl}
+                  imageAlt={`Ilustrasi soal nomor ${currentIndex + 1}`}
+                  className="text-base sm:text-lg text-slate-900 leading-relaxed font-medium"
+                  imageClassName="max-h-72 rounded-lg border border-slate-200 object-contain bg-slate-50 p-1"
+                />
 
                 {/* PG Single */}
-                {currentQuestion.tipe === 'PG' && currentQuestion.opsi && (
+                {currentQuestion.tipe === 'PG' && (currentQuestion.opsi || currentQuestion.opsiImages) && (
                   <div className="space-y-2.5">
                     {(session.optionOrders[currentQuestion.id] ??
                       (['A', 'B', 'C', 'D', 'E'] as OptionLetter[])
                     )
-                      .filter((letter) => Boolean(currentQuestion.opsi?.[letter]))
+                      .filter((letter) =>
+                        Boolean(currentQuestion.opsi?.[letter] || currentQuestion.opsiImages?.[letter])
+                      )
                       .map((origLetter, displayIdx) => {
                         const displayLabel = ['A', 'B', 'C', 'D', 'E'][displayIdx] ?? origLetter;
                         const selected = session.answers[currentQuestion.id]?.pg === origLetter;
+                        const optImg = currentQuestion.opsiImages?.[origLetter];
                         return (
                           <button
                             key={origLetter}
@@ -1270,9 +1355,21 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                             >
                               {displayLabel}
                             </span>
-                            <span className="text-sm sm:text-base pt-0.5">
-                              {currentQuestion.opsi?.[origLetter]}
-                            </span>
+                            <div className="flex-1 space-y-2 pt-0.5">
+                              {currentQuestion.opsi?.[origLetter] && (
+                                <span className="block text-sm sm:text-base">
+                                  {currentQuestion.opsi[origLetter]}
+                                </span>
+                              )}
+                              {optImg && (
+                                <img
+                                  src={optImg}
+                                  alt={`Gambar opsi ${displayLabel}`}
+                                  draggable={false}
+                                  className="max-h-36 rounded-lg border border-slate-200 bg-white p-1 object-contain"
+                                />
+                              )}
+                            </div>
                           </button>
                         );
                       })}
@@ -1280,7 +1377,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 )}
 
                 {/* PG Kompleks */}
-                {currentQuestion.tipe === 'PG_KOMPLEKS' && currentQuestion.opsi && (
+                {currentQuestion.tipe === 'PG_KOMPLEKS' && (currentQuestion.opsi || currentQuestion.opsiImages) && (
                   <div className="space-y-2.5">
                     <p className="text-xs font-medium text-slate-500">
                       Pilih satu atau lebih jawaban yang benar:
@@ -1288,11 +1385,14 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                     {(session.optionOrders[currentQuestion.id] ??
                       (['A', 'B', 'C', 'D', 'E'] as OptionLetter[])
                     )
-                      .filter((letter) => Boolean(currentQuestion.opsi?.[letter]))
+                      .filter((letter) =>
+                        Boolean(currentQuestion.opsi?.[letter] || currentQuestion.opsiImages?.[letter])
+                      )
                       .map((origLetter, displayIdx) => {
                         const displayLabel = ['A', 'B', 'C', 'D', 'E'][displayIdx] ?? origLetter;
                         const picked = session.answers[currentQuestion.id]?.kompleks ?? [];
                         const selected = picked.includes(origLetter);
+                        const optImg = currentQuestion.opsiImages?.[origLetter];
                         return (
                           <button
                             key={origLetter}
@@ -1323,9 +1423,21 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                             >
                               {selected ? '✓' : displayLabel}
                             </span>
-                            <span className="text-sm sm:text-base">
-                              {currentQuestion.opsi?.[origLetter]}
-                            </span>
+                            <div className="flex-1 space-y-2">
+                              {currentQuestion.opsi?.[origLetter] && (
+                                <span className="block text-sm sm:text-base">
+                                  {currentQuestion.opsi[origLetter]}
+                                </span>
+                              )}
+                              {optImg && (
+                                <img
+                                  src={optImg}
+                                  alt={`Gambar opsi ${displayLabel}`}
+                                  draggable={false}
+                                  className="max-h-36 rounded-lg border border-slate-200 bg-white p-1 object-contain"
+                                />
+                              )}
+                            </div>
                           </button>
                         );
                       })}

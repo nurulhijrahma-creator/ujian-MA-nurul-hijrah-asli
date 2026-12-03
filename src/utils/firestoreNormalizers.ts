@@ -1,8 +1,10 @@
+import { sanitizeQuestionItem } from './richContent';
 import type {
   ClassRoom,
   ExamSchedule,
   ExamSession,
   QuestionBank,
+  QuestionItem,
   StudentParticipant,
   Subject,
   UserAccount,
@@ -81,11 +83,15 @@ export function normalizeBank(raw: Record<string, unknown>, docId: string): Ques
   const tRaw = str(raw.tingkat, 'XII').toUpperCase();
   const tingkat: QuestionBank['tingkat'] =
     tRaw === 'X' ? 'X' : tRaw === 'XI' ? 'XI' : tRaw === 'SEMUA' ? 'Semua' : 'XII';
-  const questions = Array.isArray(raw.questions)
+  const rawQuestions = Array.isArray(raw.questions)
     ? raw.questions
     : Array.isArray(raw.soal)
       ? raw.soal
       : [];
+  const questions: QuestionItem[] = rawQuestions
+    .filter((q): q is QuestionItem => Boolean(q && typeof q === 'object'))
+    .map((q) => sanitizeQuestionItem(q));
+
   return {
     id: str(raw.id, docId),
     judul: str(raw.judul ?? raw.nama, 'Bank Soal'),

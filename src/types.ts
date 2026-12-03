@@ -57,8 +57,11 @@ export interface QuestionItem {
   id: string;
   tipe: QuestionType;
   pertanyaan: string;
+  pertanyaanHtml?: string;
   gambarUrl?: string;
   opsi?: Partial<Record<OptionLetter, string>>;
+  opsiHtml?: Partial<Record<OptionLetter, string>>;
+  opsiImages?: Partial<Record<OptionLetter, string>>;
   kunciPG?: OptionLetter;
   kunciKompleks?: OptionLetter[];
   kunciBenarSalah?: 'BENAR' | 'SALAH';

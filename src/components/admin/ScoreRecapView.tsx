@@ -21,6 +21,7 @@ import {
   getTeacherSubjects,
 } from '../../utils/teacherScope';
 import type { ExamSession, UserAccount } from '../../types';
+import { RichContent } from '../common/RichContent';
 import { StatusBadge } from '../common/StatusBadge';
 
 interface ScoreRecapViewProps {
@@ -365,7 +366,14 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
                       <p className="text-xs font-bold text-emerald-800">
                         Soal #{idx + 1} ({q.tipe}) · Bobot Maks: {q.bobot}
                       </p>
-                      <p className="text-sm font-medium text-slate-900">{q.pertanyaan}</p>
+                      <RichContent
+                        html={q.pertanyaanHtml}
+                        plainText={q.pertanyaan}
+                        gambarUrl={q.gambarUrl}
+                        imageAlt={`Ilustrasi soal ${idx + 1}`}
+                        className="text-sm font-medium text-slate-900"
+                        imageClassName="max-h-40 rounded border border-slate-200 bg-white p-1"
+                      />
                       <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-sm text-slate-800">
                         <span className="text-xs font-semibold text-slate-500 block mb-1">
                           Jawaban Siswa:

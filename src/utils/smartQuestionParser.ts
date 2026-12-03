@@ -1,3 +1,8 @@
+import {
+  escapeHtmlText,
+  extractPlainTextFromHtml,
+  sanitizeRichHtml,
+} from './richContent';
 import type {
   MatchingPair,
   OptionLetter,
@@ -197,10 +202,30 @@ function parseSingleQuestionBlock(
   blockText: string,
   questionNumber: number,
   bottomKeys: Map<number, string>,
-  embeddedImages: string[] = []
+  embeddedImages: string[] = [],
+  embeddedTables: string[] = []
 ): ParsedQuestionDraft {
   const notes: string[] = [];
   let working = cleanText(blockText);
+
+  // Extract inline table placeholders [[TABLE_N]] if present, marking their lines so they are never treated as matching pairs
+  const resolvedTables: string[] = [];
+  const tableLineSet = new Set<string>();
+  working = working.replace(/\[\[TABLE_(\d+)\]\]/g, (_full, idxStr: string) => {
+    const idx = parseInt(idxStr, 10);
+    const tblHtml = embeddedTables[idx];
+    if (tblHtml) {
+      resolvedTables.push(sanitizeRichHtml(tblHtml));
+      const tblPlain = extractPlainTextFromHtml(tblHtml);
+      tblPlain
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .forEach((l) => tableLineSet.add(l));
+      return tblPlain ? `\n${tblPlain}\n` : '';
+    }
+    return '';
+  });
 
   // Extract inline image placeholder [[IMG_0]] if present
   let gambarUrl: string | undefined;
@@ -257,8 +282,12 @@ function parseSingleQuestionBlock(
   let inOptions = false;
 
   for (const line of expandedLines) {
-    // Check matching pair lines if explicit matching or arrow syntax
-    if (explicitType === 'MENJODOHKAN' || (!inOptions && /(.+?)\s*(?:->|=>|<->|\|)\s*(.+)/.test(line) && !optPattern.test(line))) {
+    // Check matching pair lines if explicit matching or arrow syntax (never treat embedded HTML table rows as pairs)
+    if (
+      !tableLineSet.has(line) &&
+      (explicitType === 'MENJODOHKAN' ||
+        (!inOptions && /(.+?)\s*(?:->|=>|<->|\|)\s*(.+)/.test(line) && !optPattern.test(line)))
+    ) {
       const pairMatch = line.match(/^(?:\d+[.)]\s*)?(.+?)\s*(?:->|=>|<->|=|\|)\s*(.+)$/);
       if (pairMatch && !/^https?:/i.test(line)) {
         matchingPairs.push({
@@ -314,6 +343,15 @@ function parseSingleQuestionBlock(
   const pertanyaan = questionLines.join('\n').trim() || working;
   const effectiveRawKey = rawKeyFromBlock ?? bottomKeys.get(questionNumber) ?? null;
 
+  let pertanyaanHtml: string | undefined;
+  if (resolvedTables.length > 0) {
+    const introParagraphs = questionLines
+      .filter((ql) => !resolvedTables.some((t) => extractPlainTextFromHtml(t).includes(ql)))
+      .map((ql) => `<p>${escapeHtmlText(ql)}</p>`)
+      .join('');
+    pertanyaanHtml = sanitizeRichHtml(`${introParagraphs}${resolvedTables.join('')}`);
+  }
+
   // Determine QuestionType
   let tipe: QuestionType = explicitType ?? 'PG';
   const optionCount = Object.keys(opsi).length;
@@ -347,6 +385,7 @@ function parseSingleQuestionBlock(
     id: uid('q'),
     tipe,
     pertanyaan,
+    ...(pertanyaanHtml ? { pertanyaanHtml } : {}),
     bobot,
     ...(gambarUrl ? { gambarUrl } : {}),
     ...(pembahasan ? { pembahasan } : {}),
@@ -428,11 +467,12 @@ function parseSingleQuestionBlock(
  */
 export function parseRawTextToQuestions(
   rawText: string,
-  embeddedImages: string[] = []
+  embeddedImages: string[] = [],
+  embeddedTables: string[] = []
 ): ParsedQuestionDraft[] {
   const { blocks, bottomKeys } = splitMessyTextIntoBlocks(rawText);
   return blocks.map((block) =>
-    parseSingleQuestionBlock(block.text, block.num, bottomKeys, embeddedImages)
+    parseSingleQuestionBlock(block.text, block.num, bottomKeys, embeddedImages, embeddedTables)
   );
 }
 
@@ -454,13 +494,21 @@ export function parseDocxHtmlToQuestions(html: string): ParsedQuestionDraft[] {
     (_m, inner: string) => `[[CORRECT]] ${inner}`
   );
 
-  // Extract tables cleanly if Word template uses tables
+  // Extract tables cleanly if Word template uses tabular question spreadsheets
   if (/<table\b/i.test(processed)) {
     const tableDrafts = tryParseHtmlTables(processed, embeddedImages);
     if (tableDrafts.length > 0) {
       return tableDrafts;
     }
   }
+
+  // Otherwise preserve inline data tables inside individual questions
+  const embeddedTables: string[] = [];
+  processed = processed.replace(/<table\b[\s\S]*?<\/table>/gi, (tableMatch) => {
+    const idx = embeddedTables.length;
+    embeddedTables.push(sanitizeRichHtml(tableMatch));
+    return `\n[[TABLE_${idx}]]\n`;
+  });
 
   // Convert block tags to newlines and strip remaining HTML tags
   const plain = processed
@@ -475,7 +523,7 @@ export function parseDocxHtmlToQuestions(html: string): ParsedQuestionDraft[] {
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'");
 
-  return parseRawTextToQuestions(plain, embeddedImages);
+  return parseRawTextToQuestions(plain, embeddedImages, embeddedTables);
 }
 
 function stripTags(html: string): string {

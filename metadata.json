@@ -2,5 +2,5 @@
   "name": "CBT MA Nurul Hijrah - Ujian Online",
   "description": "Aplikasi web Computer Based Test (CBT) modern untuk MA Nurul Hijrah dengan dukungan Firebase real-time, Smart AI Question Parser, Live Monitoring WebRTC, dan PWA.",
   "requestFramePermissions": ["camera", "microphone"],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

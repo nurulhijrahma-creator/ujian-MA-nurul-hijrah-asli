@@ -39,6 +39,7 @@ interface SmartAiImporterModalProps {
   bankTitle: string;
   onClose: () => void;
   onSaveQuestions: (questions: QuestionItem[]) => Promise<void>;
+  onOpenAiGenerator?: () => void;
 }
 
 const SAMPLE_PASTE = `1. Rukun Islam yang kedua adalah...
@@ -88,6 +89,7 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
   bankTitle,
   onClose,
   onSaveQuestions,
+  onOpenAiGenerator,
 }) => {
   const [tab, setTab] = useState<'paste' | 'file'>('paste');
   const [rawText, setRawText] = useState('');
@@ -370,14 +372,29 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            aria-label="Tutup importer"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-emerald-100 hover:bg-emerald-800"
-          >
-            <X className="h-5 w-5" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenAiGenerator && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenAiGenerator();
+                }}
+                className="hidden sm:inline-flex items-center gap-1 rounded-lg bg-emerald-800/80 border border-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-emerald-50 hover:bg-emerald-700"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+                <span>AI Buat Soal Otomatis</span>
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="Tutup importer"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-emerald-100 hover:bg-emerald-800"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-5">

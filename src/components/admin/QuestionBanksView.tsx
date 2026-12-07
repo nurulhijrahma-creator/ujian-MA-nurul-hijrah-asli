@@ -8,6 +8,7 @@ import {
   Radio,
   Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
@@ -34,6 +35,7 @@ import { RichContent } from '../common/RichContent';
 import { StatusBadge } from '../common/StatusBadge';
 import { RichQuestionEditor } from './RichQuestionEditor';
 import { SmartAiImporterModal } from './SmartAiImporterModal';
+import { AiQuestionGeneratorModal } from './AiQuestionGeneratorModal';
 
 interface QuestionBanksViewProps {
   currentUser: UserAccount;
@@ -63,6 +65,7 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
   const { banks, subjects, globalBroadcast, upsertBank, deleteBank } = useCbtStore();
   const [selectedBankId, setSelectedBankId] = useState<string>('');
   const [importerOpen, setImporterOpen] = useState(false);
+  const [aiGeneratorOpen, setAiGeneratorOpen] = useState(false);
 
   const isGuru = currentUser.role === 'guru';
   const teacherSubjects = useMemo(
@@ -556,6 +559,16 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
+                    data-testid="open-ai-generator-btn"
+                    onClick={() => setAiGeneratorOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#064e3b] px-3.5 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-[#047857] shadow-sm"
+                  >
+                    <Wand2 className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+                    <span>AI Buat Soal Otomatis</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="open-smart-importer-btn"
                     onClick={() => setImporterOpen(true)}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#047857] px-3.5 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-[#065f46]"
                   >
@@ -1149,6 +1162,24 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
           bankTitle={activeBank.judul}
           onClose={() => setImporterOpen(false)}
           onSaveQuestions={handleSaveImportedQuestions}
+          onOpenAiGenerator={() => {
+            setImporterOpen(false);
+            setAiGeneratorOpen(true);
+          }}
+        />
+      )}
+
+      {aiGeneratorOpen && activeBank && (
+        <AiQuestionGeneratorModal
+          bankTitle={activeBank.judul}
+          subjectName={activeBank.mapelNama}
+          gradeLevel={activeBank.tingkat}
+          onClose={() => setAiGeneratorOpen(false)}
+          onSaveQuestions={handleSaveImportedQuestions}
+          onSwitchToImporter={() => {
+            setAiGeneratorOpen(false);
+            setImporterOpen(true);
+          }}
         />
       )}
     </div>

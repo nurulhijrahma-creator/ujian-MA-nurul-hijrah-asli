@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AiGeneratorError,
   buildGenerationBatches,
   generateQuestionsInBatches,
   mergeBatchIntoDrafts,
   normalizeRawAiQuestion,
+  resolveAdaptiveBatchSize,
   validateAiGeneratorConfig,
 } from './aiQuestionGenerator';
 
@@ -308,4 +310,121 @@ test('generateQuestionsInBatches chunks into 5-item batches, auto-recovers from 
     /Invalid API key/
   );
   assert.equal(authCalls, 1);
+});
+
+test('generateQuestionsInBatches supports NDJSON keepalive streams and stops immediately on quotaExhausted', async () => {
+  assert.equal(resolveAdaptiveBatchSize({ questionTypeMode: 'PG', includeTable: false }), 5);
+  assert.equal(resolveAdaptiveBatchSize({ questionTypeMode: 'CAMPURAN', includeTable: false }), 4);
+  assert.equal(resolveAdaptiveBatchSize({ questionTypeMode: 'PG', includeTable: true }), 4);
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(
+        encoder.encode(
+          JSON.stringify({ type: 'progress', model: 'gemini-3.1-flash-lite' }) + '\n'
+        )
+      );
+      controller.enqueue(
+        encoder.encode(
+          JSON.stringify({
+            type: 'result',
+            model: 'gemini-3.1-flash-lite',
+            questions: [
+              {
+                tipe: 'BENAR_SALAH',
+                pertanyaan: 'Zakat fitrah wajib ditunaikan sebelum salat Id.',
+                kunciBenarSalah: 'BENAR',
+              },
+            ],
+          }) + '\n'
+        )
+      );
+      controller.close();
+    },
+  });
+
+  const ndjsonFetch = (async () =>
+    new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+    })) as typeof fetch;
+
+  const statuses: string[] = [];
+  const res = await generateQuestionsInBatches(
+    {
+      prompt: 'Buat 1 soal Fiqih',
+      subjectName: 'Fiqih',
+      gradeLevel: 'X',
+      totalCount: 1,
+      questionTypeMode: 'BENAR_SALAH',
+      difficulty: 'Dasar (LOTS)',
+      language: 'Bahasa Indonesia',
+      includeTable: false,
+      includeExplanation: true,
+      referenceMaterial: '',
+      defaultWeight: 1,
+    },
+    {
+      fetchImpl: ndjsonFetch,
+      onStatus: (s) => {
+        if (s) statuses.push(s);
+      },
+    }
+  );
+  assert.equal(res.drafts.length, 1);
+  assert.equal(res.modelUsed, 'gemini-3.1-flash-lite');
+  assert.ok(statuses.some((s) => s.includes('gemini-3.1-flash-lite')));
+
+  // Daily quotaExhausted on NDJSON frame must stop immediately with 0 retries
+  let dailyCalls = 0;
+  const dailyExhaustedFetch = (async () => {
+    dailyCalls += 1;
+    const errStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            JSON.stringify({
+              type: 'error',
+              status: 429,
+              quotaExhausted: true,
+              error: 'Kuota harian Gemini API Free Tier telah tercapai.',
+            }) + '\n'
+          )
+        );
+        controller.close();
+      },
+    });
+    return new Response(errStream, {
+      status: 200,
+      headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+    });
+  }) as typeof fetch;
+
+  let caughtErr: unknown;
+  try {
+    await generateQuestionsInBatches(
+      {
+        prompt: 'Buat 5 soal Akidah',
+        subjectName: 'Akidah Akhlak',
+        gradeLevel: 'X',
+        totalCount: 5,
+        questionTypeMode: 'PG',
+        difficulty: 'Menengah',
+        language: 'Bahasa Indonesia',
+        includeTable: false,
+        includeExplanation: true,
+        referenceMaterial: '',
+        defaultWeight: 1,
+      },
+      { fetchImpl: dailyExhaustedFetch, retryDelaysMs: [1, 1, 1], interBatchDelayMs: 0 }
+    );
+  } catch (err) {
+    caughtErr = err;
+  }
+
+  assert.equal(dailyCalls, 1);
+  assert.ok(caughtErr instanceof AiGeneratorError);
+  assert.equal((caughtErr as AiGeneratorError).quotaExhausted, true);
+  assert.match((caughtErr as Error).message, /Kuota harian Gemini API Free Tier/);
 });

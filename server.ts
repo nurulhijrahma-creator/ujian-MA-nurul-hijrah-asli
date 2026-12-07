@@ -12,8 +12,10 @@ const HOST = '0.0.0.0';
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MAX_BATCH_COUNT = 10;
-const PER_ATTEMPT_TIMEOUT_MS = 24_000;
-const MODEL_COOLDOWN_MS = 35_000;
+const STREAM_IDLE_TIMEOUT_MS = 28_000;
+const STREAM_TOTAL_TIMEOUT_MS = 52_000;
+const SHORT_COOLDOWN_MS = 25_000;
+const MAX_DAILY_COOLDOWN_MS = 12 * 3600_000;
 const MAX_CONCURRENT_AI_CALLS = 2;
 
 type RequestedQuestionMode =
@@ -39,6 +41,12 @@ interface GenerateBatchBody {
   avoidStems?: string[];
   batchIndex?: number;
   totalBatches?: number;
+  streamKeepalive?: boolean;
+}
+
+interface ModelCooldownEntry {
+  until: number;
+  isDaily: boolean;
 }
 
 interface AttemptSpec {
@@ -50,10 +58,8 @@ interface AttemptSpec {
 let cachedAiClient: GoogleGenAI | null = null;
 let cachedKeySignature = '';
 
-// Cooldown tracker so congested models don't waste retry budget on consecutive batches
-const modelCooldownUntil = new Map<string, number>();
+const modelCooldowns = new Map<string, ModelCooldownEntry>();
 
-// Lightweight FIFO concurrency queue to prevent burst 429 across simultaneous users
 let activeAiCalls = 0;
 const pendingAiQueue: Array<() => void> = [];
 
@@ -90,106 +96,135 @@ function getGeminiClient(): GoogleGenAI | null {
   return cachedAiClient;
 }
 
-const QUESTION_RESPONSE_SCHEMA: Schema = {
-  type: Type.OBJECT,
-  required: ['questions'],
-  properties: {
-    questions: {
+function buildQuestionResponseSchema(
+  mode: RequestedQuestionMode = 'CAMPURAN',
+  includeTable = false,
+  includeExplanation = true
+): Schema {
+  const properties: Record<string, Schema> = {
+    tipe: {
+      type: Type.STRING,
+      description: 'Salah satu dari: PG, PG_KOMPLEKS, BENAR_SALAH, ISIAN, URAIAN, MENJODOHKAN',
+    },
+    pertanyaan: {
+      type: Type.STRING,
+      description: 'Teks pertanyaan utama yang jelas, lengkap, dan siap diujikan.',
+    },
+    kunciJawaban: {
+      type: Type.STRING,
+      description:
+        'Ringkasan kunci wajib diisi! PG: 1 huruf ("A"-"E"); PG_KOMPLEKS: misal "A, C"; BENAR_SALAH: "BENAR"/"SALAH"; ISIAN: "jawaban1 | jawaban2"; URAIAN: pedoman penilaian; MENJODOHKAN: ringkasan pasangan.',
+    },
+  };
+
+  const required = ['tipe', 'pertanyaan', 'kunciJawaban'];
+
+  if (includeTable || mode === 'CAMPURAN') {
+    properties.pertanyaanHtml = {
+      type: Type.STRING,
+      description:
+        'Opsional HTML aman (<p>, <table><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table>, <strong>, <sup>, <sub>, <br>) jika soal memakai tabel data atau rumus berformat.',
+    };
+  }
+
+  if (mode === 'PG' || mode === 'PG_KOMPLEKS' || mode === 'CAMPURAN') {
+    properties.opsiA = { type: Type.STRING };
+    properties.opsiB = { type: Type.STRING };
+    properties.opsiC = { type: Type.STRING };
+    properties.opsiD = { type: Type.STRING };
+    properties.opsiE = { type: Type.STRING };
+  }
+  if (mode === 'PG' || mode === 'CAMPURAN') {
+    properties.kunciPG = {
+      type: Type.STRING,
+      description: 'Tipe PG: WAJIB tepat 1 huruf kapital (A, B, C, D, atau E).',
+    };
+  }
+  if (mode === 'PG_KOMPLEKS' || mode === 'CAMPURAN') {
+    properties.kunciKompleks = {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Tipe PG_KOMPLEKS: daftar huruf benar saja, misal ["A","C","D"].',
+    };
+  }
+  if (mode === 'BENAR_SALAH' || mode === 'CAMPURAN') {
+    properties.kunciBenarSalah = {
+      type: Type.STRING,
+      description: 'Tipe BENAR_SALAH: BENAR atau SALAH.',
+    };
+  }
+  if (mode === 'ISIAN' || mode === 'CAMPURAN') {
+    properties.kunciIsian = {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Tipe ISIAN: variasi jawaban benar singkat.',
+    };
+  }
+  if (mode === 'URAIAN' || mode === 'CAMPURAN') {
+    properties.rubrikUraian = {
+      type: Type.STRING,
+      description: 'Tipe URAIAN: pedoman penskoran / kunci jawaban esai lengkap.',
+    };
+  }
+  if (mode === 'MENJODOHKAN' || mode === 'CAMPURAN') {
+    properties.pasangan = {
       type: Type.ARRAY,
       items: {
         type: Type.OBJECT,
-        required: ['tipe', 'pertanyaan', 'kunciJawaban', 'pembahasan'],
+        required: ['kiri', 'kanan'],
         properties: {
-          tipe: {
-            type: Type.STRING,
-            description:
-              'Harus salah satu dari: PG, PG_KOMPLEKS, BENAR_SALAH, ISIAN, URAIAN, MENJODOHKAN',
-          },
-          pertanyaan: {
-            type: Type.STRING,
-            description: 'Teks pertanyaan utama yang jelas, lengkap, dan siap diujikan.',
-          },
-          pertanyaanHtml: {
-            type: Type.STRING,
-            description:
-              'Opsional HTML aman (<p>, <table><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table>, <strong>, <sup>, <sub>, <br>) jika soal memakai tabel data, rumus berformat, atau kutipan paragraf.',
-          },
-          opsiA: { type: Type.STRING },
-          opsiB: { type: Type.STRING },
-          opsiC: { type: Type.STRING },
-          opsiD: { type: Type.STRING },
-          opsiE: { type: Type.STRING },
-          kunciJawaban: {
-            type: Type.STRING,
-            description:
-              'WAJIB DIISI untuk semua tipe! PG: huruf saja ("A"/"B"/"C"/"D"/"E"); PG_KOMPLEKS: misal "A, C, D"; BENAR_SALAH: "BENAR" atau "SALAH"; ISIAN: "jawaban1 | jawaban2"; URAIAN: pedoman penilaian; MENJODOHKAN: ringkasan pasangan.',
-          },
-          kunciPG: {
-            type: Type.STRING,
-            description:
-              'Untuk tipe PG: WAJIB tepat 1 huruf kapital (A, B, C, D, atau E). JANGAN menulis teks jawaban di sini.',
-          },
-          kunciKompleks: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Untuk tipe PG_KOMPLEKS: daftar huruf benar saja, misal ["A","C","D"].',
-          },
-          kunciBenarSalah: {
-            type: Type.STRING,
-            description: 'Untuk tipe BENAR_SALAH: BENAR atau SALAH.',
-          },
-          kunciIsian: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Untuk tipe ISIAN: variasi jawaban benar singkat.',
-          },
-          rubrikUraian: {
-            type: Type.STRING,
-            description: 'Untuk tipe URAIAN: pedoman penskoran / kunci jawaban esai lengkap.',
-          },
-          pasangan: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              required: ['kiri', 'kanan'],
-              properties: {
-                kiri: { type: Type.STRING },
-                kanan: { type: Type.STRING },
-              },
-            },
-            description: 'Untuk tipe MENJODOHKAN: minimal 3 pasangan kiri dan kanan.',
-          },
-          pembahasan: {
-            type: Type.STRING,
-            description: 'Pembahasan ringkas dan akurat mengenai jawaban benar.',
-          },
+          kiri: { type: Type.STRING },
+          kanan: { type: Type.STRING },
+        },
+      },
+      description: 'Tipe MENJODOHKAN: minimal 3 pasangan kiri dan kanan.',
+    };
+  }
+  if (includeExplanation) {
+    properties.pembahasan = {
+      type: Type.STRING,
+      description: 'Pembahasan ringkas dan akurat mengenai jawaban benar.',
+    };
+    required.push('pembahasan');
+  }
+
+  return {
+    type: Type.OBJECT,
+    required: ['questions'],
+    properties: {
+      questions: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          required,
+          properties,
         },
       },
     },
-  },
-};
+  };
+}
 
 function buildServerSystemInstruction(body: GenerateBatchBody): string {
   const includeTable = Boolean(body.includeTable);
   const includeExplanation = body.includeExplanation !== false;
   return [
     'Anda adalah pakar pembuat soal asesmen / CBT profesional untuk jenjang Madrasah Aliyah / SMA dan umum.',
-    'Tugas Anda adalah menghasilkan butir soal bermutu tinggi dalam format JSON sesuai schema.',
+    'Hasilkan butir soal bermutu tinggi dalam JSON sesuai schema secara ringkas, padat, dan akurat.',
     'Aturan ketat:',
-    '- Pastikan seluruh isi akurat secara keilmuan, tidak ambigu, dan bebas teks placeholder.',
-    '- Untuk tipe PG: wajib isi opsiA, opsiB, opsiC, opsiD, dan opsiE (atau minimal A-D) serta kunciPG tepat satu huruf (A/B/C/D/E).',
-    '- Untuk tipe PG_KOMPLEKS: wajib isi opsiA-opsiE dan kunciKompleks minimal 2 huruf jawaban benar.',
-    '- Untuk tipe BENAR_SALAH: buat pernyataan tegas yang bernilai benar/salah dan isi kunciBenarSalah dengan "BENAR" atau "SALAH".',
-    '- Untuk tipe ISIAN: isi kunciIsian berupa array berisi 1-3 variasi penulisan jawaban singkat yang benar.',
-    '- Untuk tipe URAIAN: isi rubrikUraian secara rinci beserta poin penilaian.',
-    '- Untuk tipe MENJODOHKAN: isi pasangan minimal 3 butir {kiri, kanan} yang sepadan dan logis.',
+    '- Pastikan isi akurat secara keilmuan, tidak ambigu, dan bebas teks placeholder.',
+    '- Tipe PG: isi opsiA-opsiE dan kunciPG tepat satu huruf kapital (A/B/C/D/E).',
+    '- Tipe PG_KOMPLEKS: isi opsiA-opsiE dan kunciKompleks minimal 2 huruf jawaban benar.',
+    '- Tipe BENAR_SALAH: pernyataan tegas bernilai benar/salah dan kunciBenarSalah "BENAR" atau "SALAH".',
+    '- Tipe ISIAN: kunciIsian array berisi 1-3 variasi jawaban benar singkat.',
+    '- Tipe URAIAN: rubrikUraian beserta poin penilaian.',
+    '- Tipe MENJODOHKAN: pasangan minimal 3 butir {kiri, kanan}.',
     includeTable
-      ? '- Sertakan tabel HTML bersih (<table><thead>...</thead><tbody>...</tbody></table>) di field pertanyaanHtml bila relevan untuk data, jadwal, perbandingan, atau hitungan.'
-      : '- Isi pertanyaanHtml hanya jika soal membutuhkan tabel HTML, rumus pangkat/indeks (<sup>/<sub>), atau format paragraf rapi.',
+      ? '- Sertakan tabel HTML ringkas (<table><thead>...</thead><tbody>...</tbody></table>) di pertanyaanHtml bila relevan.'
+      : '- Isi pertanyaanHtml hanya jika soal membutuhkan tabel HTML atau format khusus.',
     includeExplanation
-      ? '- Isi field pembahasan secara singkat, jelas, dan edukatif.'
-      : '- Field pembahasan boleh dikosongkan.',
-    '- Setiap soal harus unik dan tidak mengulang stem/pertanyaan yang sudah ada pada daftar pengecualian.',
+      ? '- Isi pembahasan secara singkat (1-2 kalimat) dan jelas.'
+      : '- Jangan buat field pembahasan.',
+    '- Jangan mengulang soal yang ada pada daftar pengecualian.',
   ].join('\n');
 }
 
@@ -202,12 +237,12 @@ function buildServerUserPrompt(body: GenerateBatchBody, batchCount: number): str
   const language = (body.language ?? 'Sesuai Prompt').trim();
   const referenceMaterial = (body.referenceMaterial ?? '').trim();
   const avoidStems = Array.isArray(body.avoidStems)
-    ? body.avoidStems.map((s) => String(s).trim()).filter(Boolean).slice(-45)
+    ? body.avoidStems.map((s) => String(s).trim()).filter(Boolean).slice(-35)
     : [];
 
   const typeInstruction =
     mode === 'CAMPURAN'
-      ? 'Buat variasi tipe soal secara proporsional (campuran PG, PG_KOMPLEKS, BENAR_SALAH, ISIAN, URAIAN, dan/atau MENJODOHKAN sesuai kecocokan materi dan instruksi pengguna).'
+      ? 'Buat variasi tipe soal secara proporsional (campuran PG, PG_KOMPLEKS, BENAR_SALAH, ISIAN, URAIAN, dan/atau MENJODOHKAN sesuai kecocokan materi).'
       : `Semua ${batchCount} soal pada batch ini WAJIB bertipe "${mode}".`;
 
   const sections = [
@@ -222,19 +257,19 @@ function buildServerUserPrompt(body: GenerateBatchBody, batchCount: number): str
 
   if (body.totalBatches && body.totalBatches > 1) {
     sections.push(
-      `Konteks Batch: Ini adalah batch ${body.batchIndex ?? 1} dari ${body.totalBatches}. Buat variasi sudut pandang, konsep, dan konteks soal yang berbeda dari batch lain.`
+      `Konteks Batch: Batch ${body.batchIndex ?? 1} dari ${body.totalBatches}. Gunakan variasi subtopik berbeda.`
     );
   }
 
   if (referenceMaterial) {
     sections.push(
-      `Materi / Kisi-kisi Referensi Tambahan:\n"""\n${referenceMaterial.slice(0, 14000)}\n"""`
+      `Materi / Kisi-kisi Referensi Tambahan:\n"""\n${referenceMaterial.slice(0, 12000)}\n"""`
     );
   }
 
   if (avoidStems.length > 0) {
     sections.push(
-      `Daftar topik/pertanyaan yang SUDAH dibuat (JANGAN diulang atau mirip persis):\n- ${avoidStems.join('\n- ')}`
+      `Topik/soal yang SUDAH dibuat (JANGAN diulang):\n- ${avoidStems.join('\n- ')}`
     );
   }
 
@@ -251,10 +286,42 @@ function isAuthError(err: unknown): boolean {
   );
 }
 
-function isRateLimitError(err: unknown): boolean {
+function extractRateLimitInfo(err: unknown): {
+  isRateLimit: boolean;
+  isDailyQuota: boolean;
+  cooldownMs: number;
+} {
   const message = err instanceof Error ? err.message : String(err);
   const status = (err as { status?: number })?.status;
-  return status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit|429/i.test(message);
+  const isRateLimit =
+    status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit|429/i.test(message);
+
+  if (!isRateLimit) {
+    return { isRateLimit: false, isDailyQuota: false, cooldownMs: 0 };
+  }
+
+  let retrySeconds = 0;
+  const retryMatch = message.match(/\\?"retryDelay\\?"\s*:\s*\\?"(\d+(?:\.\d+)?)s\\?"/i);
+  if (retryMatch) {
+    retrySeconds = Number(retryMatch[1]) || 0;
+  }
+
+  const isDailyQuota =
+    /PerDay|requests per day|GenerateRequestsPerDay/i.test(message) || retrySeconds > 120;
+
+  if (isDailyQuota) {
+    const cooldownMs =
+      retrySeconds > 0
+        ? Math.max(15 * 60_000, Math.min(retrySeconds * 1000, MAX_DAILY_COOLDOWN_MS))
+        : 30 * 60_000;
+    return { isRateLimit: true, isDailyQuota: true, cooldownMs };
+  }
+
+  const cooldownMs =
+    retrySeconds > 0
+      ? Math.max(10_000, Math.min(retrySeconds * 1000, 60_000))
+      : SHORT_COOLDOWN_MS;
+  return { isRateLimit: true, isDailyQuota: false, cooldownMs };
 }
 
 function isRetryableError(err: unknown): boolean {
@@ -276,7 +343,10 @@ function isRetryableError(err: unknown): boolean {
   );
 }
 
-function classifyGeminiError(err: unknown): { status: number; message: string } {
+function classifyGeminiError(
+  err: unknown,
+  allDailyExhausted = false
+): { status: number; message: string; quotaExhausted?: boolean } {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const rawStatus = (err as { status?: number })?.status;
 
@@ -287,13 +357,33 @@ function classifyGeminiError(err: unknown): { status: number; message: string } 
         'Akses Gemini AI ditolak atau API key server tidak valid. Periksa kunci GEMINI_API_KEY di panel Settings > Secrets.',
     };
   }
-  if (isRateLimitError(err)) {
+
+  const rateInfo = extractRateLimitInfo(err);
+  if (allDailyExhausted || rateInfo.isDailyQuota) {
+    return {
+      status: 429,
+      quotaExhausted: true,
+      message:
+        'Kuota harian Gemini API Free Tier telah tercapai. Anda dapat mengaktifkan API key berbayar di panel Settings > Secrets untuk kuota tanpa batas harian, atau gunakan menu Smart AI Upload Soal (parser lokal gratis tanpa batas & tanpa kuota API).',
+    };
+  }
+
+  if (rateInfo.isRateLimit) {
     return {
       status: 429,
       message:
-        'Antrean AI sedang padat (429). Sistem akan otomatis mencoba ulang, atau klik Coba Lagi beberapa detik lagi.',
+        'Antrean AI sedang padat (429). Silakan tunggu beberapa detik lalu klik Coba Lagi.',
     };
   }
+
+  if (rawStatus === 503 || /503|UNAVAILABLE|Service Unavailable|high demand/i.test(rawMessage)) {
+    return {
+      status: 503,
+      message:
+        'Server AI Gemini sedang mengalami lonjakan trafik sementara (503). Sistem sudah mencoba ulang otomatis — silakan tunggu beberapa detik lalu klik Coba Lagi, atau gunakan Smart AI Upload Soal.',
+    };
+  }
+
   if (rawStatus === 404 || /NOT_FOUND/i.test(rawMessage)) {
     return {
       status: 502,
@@ -303,12 +393,19 @@ function classifyGeminiError(err: unknown): { status: number; message: string } 
   if (rawStatus === 400) {
     return {
       status: 400,
-      message: `Permintaan tidak dapat diproses oleh AI: ${rawMessage}`,
+      message: `Permintaan tidak dapat diproses oleh AI.`,
+    };
+  }
+  if (/TIMEOUT/i.test(rawMessage)) {
+    return {
+      status: 504,
+      message:
+        'Server AI membutuhkan waktu terlalu lama untuk merespons. Kurangi jumlah soal per permintaan atau coba lagi.',
     };
   }
   return {
     status: 502,
-    message: rawMessage || 'Gagal menghubungi layanan Gemini AI pada server.',
+    message: 'Layanan Gemini AI sedang sibuk sementara. Silakan klik Coba Lagi beberapa saat lagi.',
   };
 }
 
@@ -333,7 +430,6 @@ function parseQuestionsJson(rawText: string): unknown[] {
   const direct = tryParse(cleaned);
   if (direct && direct.length > 0) return direct;
 
-  // Try extracting outermost JSON object or array if commentary leaked around JSON
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
   if (firstBrace >= 0 && lastBrace > firstBrace) {
@@ -343,79 +439,167 @@ function parseQuestionsJson(rawText: string): unknown[] {
   throw new Error('Format JSON soal dari AI belum lengkap.');
 }
 
-async function callWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`TIMEOUT: Model ${label} melebihi batas waktu ${Math.round(timeoutMs / 1000)} detik.`));
-        }, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
+function isModelCoolingDown(model: string, now = Date.now()): ModelCooldownEntry | null {
+  const entry = modelCooldowns.get(model);
+  if (!entry) return null;
+  if (entry.until <= now) {
+    modelCooldowns.delete(model);
+    return null;
   }
+  return entry;
 }
 
-function buildAttemptSchedule(difficulty?: string): AttemptSpec[] {
+function buildAttemptSchedule(difficulty?: string): {
+  schedule: AttemptSpec[];
+  allDailyExhausted: boolean;
+} {
   const now = Date.now();
-  const primaryCooling = (modelCooldownUntil.get(PRIMARY_MODEL) ?? 0) > now;
-  const fallbackCooling = (modelCooldownUntil.get(FALLBACK_MODEL) ?? 0) > now;
+  const primaryCooldown = isModelCoolingDown(PRIMARY_MODEL, now);
+  const fallbackCooldown = isModelCoolingDown(FALLBACK_MODEL, now);
   const primaryLevel =
     difficulty === 'HOTS / Penalaran' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
 
-  if (primaryCooling && !fallbackCooling) {
-    return [
-      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 0 },
-      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 1400 },
-      { model: PRIMARY_MODEL, thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 2200 },
-      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 3200 },
-    ];
+  // If BOTH models hit daily quota, don't waste retries
+  if (primaryCooldown?.isDaily && fallbackCooldown?.isDaily) {
+    return { schedule: [], allDailyExhausted: true };
   }
 
-  return [
-    { model: PRIMARY_MODEL, thinkingLevel: primaryLevel, delayBeforeMs: 0 },
-    { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 400 },
-    { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 1800 },
-    { model: PRIMARY_MODEL, thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 2800 },
-  ];
+  // If primary model already hit daily quota, NEVER waste calls on it — go straight to fallback
+  if (primaryCooldown?.isDaily) {
+    return {
+      schedule: [
+        { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 0 },
+        { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 1800 },
+      ],
+      allDailyExhausted: false,
+    };
+  }
+
+  // If primary has short burst cooldown while fallback is ready
+  if (primaryCooldown && !fallbackCooldown) {
+    return {
+      schedule: [
+        { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 0 },
+        { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 1800 },
+      ],
+      allDailyExhausted: false,
+    };
+  }
+
+  return {
+    schedule: [
+      { model: PRIMARY_MODEL, thinkingLevel: primaryLevel, delayBeforeMs: 0 },
+      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 300 },
+      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 1800 },
+    ],
+    allDailyExhausted: false,
+  };
+}
+
+async function generateStreamingWithIdleTimeout(
+  ai: GoogleGenAI,
+  spec: AttemptSpec,
+  contents: string,
+  systemInstruction: string,
+  schema: Schema
+): Promise<string> {
+  const abortController = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOutReason: string | null = null;
+
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOutReason = `TIMEOUT: Model ${spec.model} tidak merespons dalam ${Math.round(STREAM_IDLE_TIMEOUT_MS / 1000)} detik.`;
+      abortController.abort();
+    }, STREAM_IDLE_TIMEOUT_MS);
+  };
+
+  totalTimer = setTimeout(() => {
+    timedOutReason = `TIMEOUT: Model ${spec.model} melebihi batas total ${Math.round(STREAM_TOTAL_TIMEOUT_MS / 1000)} detik.`;
+    abortController.abort();
+  }, STREAM_TOTAL_TIMEOUT_MS);
+
+  resetIdleTimer();
+
+  try {
+    const stream = await ai.models.generateContentStream({
+      model: spec.model,
+      contents,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: schema,
+        thinkingConfig: { thinkingLevel: spec.thinkingLevel },
+        abortSignal: abortController.signal,
+      },
+    });
+
+    let fullText = '';
+    for await (const chunk of stream) {
+      resetIdleTimer();
+      if (chunk.text) {
+        fullText += chunk.text;
+      }
+    }
+    return fullText.trim();
+  } catch (err) {
+    if (timedOutReason) {
+      throw new Error(timedOutReason);
+    }
+    throw err;
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (totalTimer) clearTimeout(totalTimer);
+  }
 }
 
 async function generateWithCascade(
   ai: GoogleGenAI,
   body: GenerateBatchBody,
-  batchCount: number
+  batchCount: number,
+  onAttempt?: (model: string) => void
 ): Promise<{ questions: unknown[]; modelUsed: string }> {
   const systemInstruction = buildServerSystemInstruction(body);
   const contents = buildServerUserPrompt(body, batchCount);
-  const schedule = buildAttemptSchedule(body.difficulty);
+  const schema = buildQuestionResponseSchema(
+    body.questionTypeMode ?? 'CAMPURAN',
+    Boolean(body.includeTable),
+    body.includeExplanation !== false
+  );
+  const { schedule, allDailyExhausted } = buildAttemptSchedule(body.difficulty);
+
+  if (allDailyExhausted || schedule.length === 0) {
+    const err = new Error('PerDay quota exhausted on all configured models.');
+    (err as { allDailyExhausted?: boolean }).allDailyExhausted = true;
+    throw err;
+  }
 
   let lastError: unknown;
+  const dailyExhaustedInRun = new Set<string>();
+
   for (let i = 0; i < schedule.length; i++) {
     const spec = schedule[i];
+    if (dailyExhaustedInRun.has(spec.model)) {
+      continue;
+    }
+
     if (spec.delayBeforeMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, spec.delayBeforeMs));
     }
 
+    onAttempt?.(spec.model);
+
     try {
-      const response = await callWithTimeout(
-        ai.models.generateContent({
-          model: spec.model,
-          contents,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: QUESTION_RESPONSE_SCHEMA,
-            thinkingConfig: { thinkingLevel: spec.thinkingLevel },
-          },
-        }),
-        PER_ATTEMPT_TIMEOUT_MS,
-        spec.model
+      const text = await generateStreamingWithIdleTimeout(
+        ai,
+        spec,
+        contents,
+        systemInstruction,
+        schema
       );
 
-      const text = (response.text ?? '').trim();
       if (!text) {
         throw new Error('AI mengembalikan respons kosong.');
       }
@@ -425,23 +609,39 @@ async function generateWithCascade(
         throw new Error('AI belum menghasilkan daftar soal pada respons JSON.');
       }
 
-      modelCooldownUntil.delete(spec.model);
+      modelCooldowns.delete(spec.model);
       return { questions: items, modelUsed: spec.model };
     } catch (err) {
       lastError = err;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `[AI Generator] Attempt ${i + 1}/${schedule.length} (${spec.model}) failed: ${errMsg}`
-      );
-
-      if (isRateLimitError(err)) {
-        modelCooldownUntil.set(spec.model, Date.now() + MODEL_COOLDOWN_MS);
+      const rateInfo = extractRateLimitInfo(err);
+      if (rateInfo.isRateLimit) {
+        modelCooldowns.set(spec.model, {
+          until: Date.now() + rateInfo.cooldownMs,
+          isDaily: rateInfo.isDailyQuota,
+        });
+        if (rateInfo.isDailyQuota) {
+          dailyExhaustedInRun.add(spec.model);
+        }
+        console.log(
+          `[AI Failover] ${spec.model} ${rateInfo.isDailyQuota ? 'daily quota reached' : 'rate limited'} -> trying next model.`
+        );
+      } else {
+        const shortMsg = (err instanceof Error ? err.message : String(err)).slice(0, 140);
+        console.log(`[AI Retry] ${spec.model} attempt ${i + 1} failed: ${shortMsg}`);
       }
 
       if (!isRetryableError(err)) {
         break;
       }
     }
+  }
+
+  const now = Date.now();
+  const bothDailyNow =
+    Boolean(isModelCoolingDown(PRIMARY_MODEL, now)?.isDaily) &&
+    Boolean(isModelCoolingDown(FALLBACK_MODEL, now)?.isDaily);
+  if (bothDailyNow && lastError instanceof Error) {
+    (lastError as { allDailyExhausted?: boolean }).allDailyExhausted = true;
   }
   throw lastError;
 }
@@ -450,7 +650,6 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
-  // Permissive CORS for /api/* across preview, shared, and installed PWA origins
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -465,6 +664,8 @@ async function startServer() {
 
   app.get('/api/ai/health', (_req: Request, res: Response) => {
     const now = Date.now();
+    const pCool = isModelCoolingDown(PRIMARY_MODEL, now);
+    const fCool = isModelCoolingDown(FALLBACK_MODEL, now);
     res.json({
       ok: true,
       model: PRIMARY_MODEL,
@@ -472,7 +673,19 @@ async function startServer() {
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       maxPerBatch: MAX_BATCH_COUNT,
       activeCalls: activeAiCalls,
-      primaryCoolingDown: (modelCooldownUntil.get(PRIMARY_MODEL) ?? 0) > now,
+      primaryCoolingDown: Boolean(pCool),
+      models: {
+        [PRIMARY_MODEL]: {
+          coolingDown: Boolean(pCool),
+          isDaily: Boolean(pCool?.isDaily),
+          retryInSeconds: pCool ? Math.ceil((pCool.until - now) / 1000) : 0,
+        },
+        [FALLBACK_MODEL]: {
+          coolingDown: Boolean(fCool),
+          isDaily: Boolean(fCool?.isDaily),
+          retryInSeconds: fCool ? Math.ceil((fCool.until - now) / 1000) : 0,
+        },
+      },
     });
   });
 
@@ -493,7 +706,58 @@ async function startServer() {
       return;
     }
 
-    const requestedCount = Math.max(1, Math.min(MAX_BATCH_COUNT, Math.round(Number(body.count) || 5)));
+    const requestedCount = Math.max(
+      1,
+      Math.min(MAX_BATCH_COUNT, Math.round(Number(body.count) || 5))
+    );
+    const useNdjsonKeepalive = Boolean(body.streamKeepalive);
+
+    if (useNdjsonKeepalive) {
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      let currentModel = isModelCoolingDown(PRIMARY_MODEL) ? FALLBACK_MODEL : PRIMARY_MODEL;
+      const writeLine = (obj: unknown) => {
+        if (!res.writableEnded) {
+          res.write(`${JSON.stringify(obj)}\n`);
+        }
+      };
+
+      writeLine({ type: 'progress', model: currentModel });
+      const keepaliveTimer = setInterval(() => {
+        writeLine({ type: 'progress', model: currentModel });
+      }, 3000);
+
+      try {
+        const { questions, modelUsed } = await runWithConcurrencyLimit(() =>
+          generateWithCascade(ai, body, requestedCount, (m) => {
+            currentModel = m;
+            writeLine({ type: 'progress', model: m });
+          })
+        );
+        clearInterval(keepaliveTimer);
+        writeLine({
+          type: 'result',
+          model: modelUsed,
+          count: questions.length,
+          questions,
+        });
+        res.end();
+      } catch (err) {
+        clearInterval(keepaliveTimer);
+        const allDaily = Boolean((err as { allDailyExhausted?: boolean })?.allDailyExhausted);
+        const { status, message, quotaExhausted } = classifyGeminiError(err, allDaily);
+        writeLine({
+          type: 'error',
+          status,
+          quotaExhausted: Boolean(quotaExhausted),
+          error: message,
+        });
+        res.end();
+      }
+      return;
+    }
 
     try {
       const { questions, modelUsed } = await runWithConcurrencyLimit(() =>
@@ -505,12 +769,12 @@ async function startServer() {
         questions,
       });
     } catch (err) {
-      const { status, message } = classifyGeminiError(err);
-      res.status(status).json({ error: message });
+      const allDaily = Boolean((err as { allDailyExhausted?: boolean })?.allDailyExhausted);
+      const { status, message, quotaExhausted } = classifyGeminiError(err, allDaily);
+      res.status(status).json({ error: message, quotaExhausted: Boolean(quotaExhausted) });
     }
   });
 
-  // Never let unknown /api/* fall through to HTML SPA fallback
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
   });
@@ -543,4 +807,5 @@ async function startServer() {
 }
 
 void startServer();
+
 

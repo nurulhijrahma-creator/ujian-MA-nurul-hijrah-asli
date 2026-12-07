@@ -19,8 +19,10 @@ import type {
   QuestionItem,
 } from '../../types';
 import {
+  AiGeneratorError,
   buildGenerationBatches,
   generateQuestionsInBatches,
+  resolveAdaptiveBatchSize,
   validateAiGeneratorConfig,
   type AiBatchProgress,
   type AiDifficultyLevel,
@@ -101,6 +103,7 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
   const [drafts, setDrafts] = useState<ParsedQuestionDraft[]>([]);
   const [lastTargetTotal, setLastTargetTotal] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState('');
+  const [isQuotaExhausted, setIsQuotaExhausted] = useState(false);
   const [statusNote, setStatusNote] = useState('');
   const [editingTempId, setEditingTempId] = useState<string | null>(null);
   const [editingStemText, setEditingStemText] = useState('');
@@ -108,8 +111,12 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const plannedBatches = useMemo(
-    () => buildGenerationBatches(Math.max(1, totalCount || 1)),
-    [totalCount]
+    () =>
+      buildGenerationBatches(
+        Math.max(1, totalCount || 1),
+        resolveAdaptiveBatchSize({ questionTypeMode, includeTable })
+      ),
+    [totalCount, questionTypeMode, includeTable]
   );
 
   const runGeneration = async (appendMode: boolean, overrideCount?: number) => {
@@ -125,6 +132,7 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
     }
 
     setErrorMsg('');
+    setIsQuotaExhausted(false);
     setStatusNote('');
     setGenerating(true);
     setProgress(null);
@@ -182,6 +190,10 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
       const msg =
         err instanceof Error ? err.message : 'Terjadi kendala saat membuat soal dengan AI.';
       setErrorMsg(msg);
+      setIsQuotaExhausted(
+        (err instanceof AiGeneratorError && err.quotaExhausted) ||
+          /kuota harian/i.test(msg)
+      );
     } finally {
       abortControllerRef.current = null;
       setGenerating(false);
@@ -676,23 +688,46 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
             <div
               role="alert"
               data-testid="ai-generator-error"
-              className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex flex-wrap items-center justify-between gap-2"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex flex-wrap items-center justify-between gap-2.5"
             >
-              <span>{errorMsg}</span>
-              <button
-                type="button"
-                onClick={() =>
-                  void runGeneration(
-                    drafts.length > 0 && remainingNeeded > 0,
-                    drafts.length > 0 && remainingNeeded > 0 ? remainingNeeded : undefined
-                  )
-                }
-                className="rounded-md bg-rose-700 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-800"
-              >
-                {drafts.length > 0 && remainingNeeded > 0
-                  ? `Lanjutkan Sisa (+${remainingNeeded})`
-                  : 'Coba Lagi'}
-              </button>
+              <span className="flex-1 min-w-[240px] leading-relaxed">{errorMsg}</span>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onSwitchToImporter && (
+                  <button
+                    type="button"
+                    data-testid="ai-generator-switch-importer-btn"
+                    onClick={() => {
+                      onClose();
+                      onSwitchToImporter();
+                    }}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold ${
+                      isQuotaExhausted
+                        ? 'bg-[#047857] text-white hover:bg-[#065f46]'
+                        : 'border border-rose-300 bg-white text-rose-800 hover:bg-rose-100'
+                    }`}
+                  >
+                    Buka Smart AI Upload Soal (Tanpa Kuota)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runGeneration(
+                      drafts.length > 0 && remainingNeeded > 0,
+                      drafts.length > 0 && remainingNeeded > 0 ? remainingNeeded : undefined
+                    )
+                  }
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold ${
+                    isQuotaExhausted
+                      ? 'border border-rose-300 bg-white text-rose-800 hover:bg-rose-100'
+                      : 'bg-rose-700 text-white hover:bg-rose-800'
+                  }`}
+                >
+                  {drafts.length > 0 && remainingNeeded > 0
+                    ? `Lanjutkan Sisa (+${remainingNeeded})`
+                    : 'Coba Lagi'}
+                </button>
+              </div>
             </div>
           )}
 

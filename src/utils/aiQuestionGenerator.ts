@@ -48,6 +48,28 @@ export interface AiBatchProgress {
 
 export const DEFAULT_AI_BATCH_SIZE = 5;
 
+export class AiGeneratorError extends Error {
+  quotaExhausted: boolean;
+  httpStatus?: number;
+
+  constructor(
+    message: string,
+    options: { quotaExhausted?: boolean; httpStatus?: number } = {}
+  ) {
+    super(message);
+    this.name = 'AiGeneratorError';
+    this.quotaExhausted = Boolean(options.quotaExhausted);
+    this.httpStatus = options.httpStatus;
+  }
+}
+
+export function resolveAdaptiveBatchSize(config: Pick<AiGeneratorRequestConfig, 'questionTypeMode' | 'includeTable'>): number {
+  if (config.questionTypeMode === 'CAMPURAN' || config.questionTypeMode === 'URAIAN' || config.includeTable) {
+    return 4;
+  }
+  return DEFAULT_AI_BATCH_SIZE;
+}
+
 const OPTION_LETTERS: OptionLetter[] = ['A', 'B', 'C', 'D', 'E'];
 const VALID_TYPES = new Set<QuestionType>([
   'PG',
@@ -361,11 +383,117 @@ export function mergeBatchIntoDrafts(
   };
 }
 
-const DEFAULT_RETRY_DELAYS_MS = [1400, 3200, 6000];
+const DEFAULT_RETRY_DELAYS_MS = [1400, 3200];
 const DEFAULT_INTER_BATCH_DELAY_MS = 350;
 
 function isRetryableHttpStatus(status: number): boolean {
   return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+interface ParsedBatchResponse {
+  ok: boolean;
+  status: number;
+  quotaExhausted: boolean;
+  error?: string;
+  model?: string;
+  questions?: unknown[];
+}
+
+async function readBatchResponse(
+  response: Response,
+  batchIndex: number,
+  totalBatches: number,
+  onStatus?: (message: string) => void
+): Promise<ParsedBatchResponse> {
+  const contentType = response.headers.get('content-type') ?? '';
+  if (contentType.includes('ndjson') && response.body) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let resultPayload: ParsedBatchResponse | null = null;
+    let lastProgressModel = '';
+
+    const processLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let frame: {
+        type?: string;
+        model?: string;
+        questions?: unknown[];
+        status?: number;
+        quotaExhausted?: boolean;
+        error?: string;
+      };
+      try {
+        frame = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+
+      if (frame.type === 'progress') {
+        if (frame.model && frame.model !== lastProgressModel) {
+          lastProgressModel = frame.model;
+          onStatus?.(
+            `Menyusun batch ${batchIndex + 1}/${totalBatches} dengan ${frame.model}...`
+          );
+        }
+      } else if (frame.type === 'result') {
+        resultPayload = {
+          ok: true,
+          status: 200,
+          quotaExhausted: false,
+          model: frame.model,
+          questions: Array.isArray(frame.questions) ? frame.questions : [],
+        };
+      } else if (frame.type === 'error') {
+        resultPayload = {
+          ok: false,
+          status: typeof frame.status === 'number' ? frame.status : 502,
+          quotaExhausted: Boolean(frame.quotaExhausted),
+          error: frame.error || 'Server AI gagal memproses batch soal.',
+        };
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          processLine(line);
+        }
+      }
+      if (done) break;
+    }
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+
+    if (resultPayload) return resultPayload;
+    return {
+      ok: false,
+      status: response.ok ? 502 : response.status,
+      quotaExhausted: false,
+      error: 'Koneksi stream AI terputus sebelum hasil diterima.',
+    };
+  }
+
+  const parsedBody = (await response.json().catch(() => ({}))) as {
+    error?: string;
+    model?: string;
+    questions?: unknown[];
+    quotaExhausted?: boolean;
+  };
+  return {
+    ok: response.ok,
+    status: response.status,
+    quotaExhausted: Boolean(parsedBody.quotaExhausted),
+    error: parsedBody.error,
+    model: parsedBody.model,
+    questions: parsedBody.questions,
+  };
 }
 
 async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -403,16 +531,14 @@ export async function generateQuestionsInBatches(
 }> {
   const validationError = validateAiGeneratorConfig(config);
   if (validationError) {
-    throw new Error(validationError);
+    throw new AiGeneratorError(validationError);
   }
 
   const fetchFn = options.fetchImpl ?? fetch;
   const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   const interBatchDelay = options.interBatchDelayMs ?? DEFAULT_INTER_BATCH_DELAY_MS;
-  const batches = buildGenerationBatches(
-    config.totalCount,
-    options.batchSize ?? DEFAULT_AI_BATCH_SIZE
-  );
+  const effectiveBatchSize = options.batchSize ?? resolveAdaptiveBatchSize(config);
+  const batches = buildGenerationBatches(config.totalCount, effectiveBatchSize);
   let workingDrafts = [...(options.existingDrafts ?? [])];
   let modelUsed = 'gemini-4-hydrogen';
   let aborted = false;
@@ -436,12 +562,8 @@ export async function generateQuestionsInBatches(
       .slice(-45)
       .map((d) => d.question.pertanyaan.slice(0, 140));
 
-    let payload: {
-      error?: string;
-      model?: string;
-      questions?: unknown[];
-    } | null = null;
-    let lastError: Error | null = null;
+    let payload: ParsedBatchResponse | null = null;
+    let lastError: AiGeneratorError | null = null;
 
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
       if (options.signal?.aborted) {
@@ -482,6 +604,7 @@ export async function generateQuestionsInBatches(
             avoidStems,
             batchIndex: i + 1,
             totalBatches: batches.length,
+            streamKeepalive: true,
           }),
         });
       } catch (err) {
@@ -489,7 +612,7 @@ export async function generateQuestionsInBatches(
           aborted = true;
           break;
         }
-        lastError = new Error(
+        lastError = new AiGeneratorError(
           err instanceof Error
             ? `Koneksi ke server AI terganggu: ${err.message}`
             : 'Koneksi ke server AI terganggu.'
@@ -497,25 +620,29 @@ export async function generateQuestionsInBatches(
         continue;
       }
 
-      const parsedBody = (await response.json().catch(() => ({}))) as {
-        error?: string;
-        model?: string;
-        questions?: unknown[];
-      };
+      const parsedBatch = await readBatchResponse(
+        response,
+        i,
+        batches.length,
+        options.onStatus
+      );
 
-      if (response.ok) {
-        payload = parsedBody;
+      if (parsedBatch.ok) {
+        payload = parsedBatch;
         lastError = null;
         options.onStatus?.('');
         break;
       }
 
       const errMessage =
-        parsedBody.error ||
-        `Server AI mengembalikan status ${response.status} pada batch ${i + 1}.`;
-      lastError = new Error(errMessage);
+        parsedBatch.error ||
+        `Server AI mengembalikan status ${parsedBatch.status} pada batch ${i + 1}.`;
+      lastError = new AiGeneratorError(errMessage, {
+        quotaExhausted: parsedBatch.quotaExhausted,
+        httpStatus: parsedBatch.status,
+      });
 
-      if (!isRetryableHttpStatus(response.status)) {
+      if (parsedBatch.quotaExhausted || !isRetryableHttpStatus(parsedBatch.status)) {
         break;
       }
     }
@@ -525,7 +652,7 @@ export async function generateQuestionsInBatches(
     }
 
     if (lastError || !payload) {
-      throw lastError ?? new Error(`Gagal menyelesaikan batch ${i + 1}.`);
+      throw lastError ?? new AiGeneratorError(`Gagal menyelesaikan batch ${i + 1}.`);
     }
 
     if (payload.model) {

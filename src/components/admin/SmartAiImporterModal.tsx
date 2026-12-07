@@ -18,6 +18,8 @@ import {
   parseCsvString,
 } from '../../utils/csvAndExport';
 import {
+  extractContentFromLegacyDoc,
+  extractGridFromXlsxWithImages,
   extractHtmlFromDocxWithAllImages,
   extractHtmlWithCompressedImages,
   extractTaggedTextFromPdf,
@@ -26,6 +28,7 @@ import {
   parseDocxHtmlToQuestions,
   parseRawTextToQuestions,
   parseRecordsToQuestions,
+  parseSpreadsheetGridToQuestions,
   smartParseWithAutoFallback,
 } from '../../utils/smartQuestionParser';
 import type { OptionLetter, ParsedQuestionDraft, QuestionItem } from '../../types';
@@ -225,25 +228,43 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
         setParseNote(
           `File HTML "${file.name}" berhasil diproses: ${parsed.length} soal (${stemImages} gambar soal, ${optionImages} gambar jawaban).`
         );
-      } else if (lower.endsWith('.csv')) {
-        const text = await file.text();
-        const rows = parseCsvString(text);
-        const parsed = parseRecordsToQuestions(rows);
+      } else if (lower.endsWith('.doc')) {
+        const arrayBuffer = await file.arrayBuffer();
+        const { html, imageCount } = await extractContentFromLegacyDoc(arrayBuffer);
+        const parsed = parseDocxHtmlToQuestions(html);
         const { stemImages, optionImages } = countDetectedImages(parsed);
         setDrafts(parsed);
         setParseNote(
-          `File CSV "${file.name}" berhasil diproses (${parsed.length} soal, ${stemImages + optionImages} gambar).`
+          `File Word "${file.name}" berhasil dibaca: ${parsed.length} soal, ${stemImages} gambar soal & ${optionImages} gambar opsi jawaban (total ${imageCount} media terdeteksi).`
+        );
+      } else if (lower.endsWith('.csv')) {
+        const text = await file.text();
+        const wb = XLSX.read(text, { type: 'string' });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rawGrid = ws ? XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' }) : [];
+        let parsed = parseSpreadsheetGridToQuestions(rawGrid);
+        if (parsed.length === 0) {
+          parsed = parseRecordsToQuestions(parseCsvString(text));
+        }
+        const { stemImages, optionImages } = countDetectedImages(parsed);
+        setDrafts(parsed);
+        setParseNote(
+          `File CSV "${file.name}" berhasil diproses (${parsed.length} soal, ${stemImages} gambar soal, ${optionImages} gambar jawaban).`
         );
       } else if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
         const buf = await file.arrayBuffer();
-        const wb = XLSX.read(buf, { type: 'array' });
-        const ws = wb.Sheets[wb.SheetNames[0]];
-        const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
-        const parsed = parseRecordsToQuestions(rows);
+        const { grid, embeddedImages } = await extractGridFromXlsxWithImages(buf);
+        let parsed = parseSpreadsheetGridToQuestions(grid, embeddedImages);
+        if (parsed.length === 0) {
+          const wb = XLSX.read(buf, { type: 'array' });
+          const ws = wb.Sheets[wb.SheetNames[0]];
+          const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+          parsed = parseRecordsToQuestions(rows, embeddedImages);
+        }
         const { stemImages, optionImages } = countDetectedImages(parsed);
         setDrafts(parsed);
         setParseNote(
-          `File Excel "${file.name}" berhasil diproses (${parsed.length} soal, ${stemImages + optionImages} gambar).`
+          `File Excel "${file.name}" berhasil diproses (${parsed.length} soal, ${stemImages} gambar soal, ${optionImages} gambar jawaban terdeteksi).`
         );
       } else {
         const text = await file.text();
@@ -493,18 +514,18 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
             <div className="rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-8 text-center">
               <FileText className="mx-auto h-10 w-10 text-emerald-700" aria-hidden="true" />
               <p className="mt-2 text-sm font-bold text-slate-900">
-                Pilih File Word (.docx), PDF (.pdf), HTML, Excel (.xlsx), atau CSV
+                Pilih File Word (.docx / .doc), PDF (.pdf), HTML, Excel (.xlsx), atau CSV
               </p>
               <p className="mt-1 text-xs text-slate-500 max-w-lg mx-auto">
-                Mendeteksi otomatis teks bernomor, tabel soal, kunci jawaban (bintang/hijau/daftar kunci),
-                serta seluruh gambar tertanam baik pada pertanyaan maupun pilihan jawaban A–E.
+                Mendeteksi otomatis teks bernomor, tabel soal (termasuk format No | Jenis | Isi | Jawaban),
+                kunci jawaban, serta seluruh gambar pada pertanyaan maupun pilihan jawaban A–E.
               </p>
               <input
                 ref={fileRef}
                 type="file"
                 aria-label="Upload file dokumen soal"
                 data-testid="smart-importer-file-input"
-                accept=".docx,.pdf,.html,.htm,.csv,.xlsx,.xls,.txt"
+                accept=".docx,.doc,.pdf,.html,.htm,.csv,.xlsx,.xls,.txt"
                 className="hidden"
                 onChange={handleFileUpload}
               />

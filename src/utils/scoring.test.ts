@@ -4,8 +4,9 @@ import {
   generateQuestionAndOptionOrders,
   calculateSessionScore,
   analyzeExamItems,
+  resolveSessionScore,
 } from './scoring';
-import type { ExamSession, QuestionItem } from '../types';
+import type { ExamSession, QuestionBank, QuestionItem } from '../types';
 
 const sampleQuestions: QuestionItem[] = [
   {
@@ -114,4 +115,64 @@ test('computes item difficulty categories correctly', () => {
   const analysis = analyzeExamItems([sampleQuestions[0], sampleQuestions[2]], sessions);
   assert.equal(analysis[0].kategori, 'Mudah');
   assert.equal(analysis[1].kategori, 'Sukar');
+});
+
+test('resolveSessionScore recovers missing scores from answers when bank exists and preserves orphan scores', () => {
+  const bank: QuestionBank = {
+    id: 'b1',
+    judul: 'Bank Test',
+    mapelId: 'm1',
+    mapelNama: 'MTK',
+    tingkat: 'XII',
+    guruId: 'g1',
+    guruNama: 'Guru',
+    questions: [
+      { ...sampleQuestions[0], kunciPG: 'b' as unknown as 'B' },
+      sampleQuestions[2],
+    ],
+    updatedAt: 1,
+  };
+
+  const staleZeroSession: ExamSession = {
+    id: 's_stale',
+    scheduleId: 'sch1',
+    scheduleJudul: 'UTS',
+    mapelNama: 'MTK',
+    namaSiswa: 'Budi',
+    noPeserta: '002',
+    kelasId: 'k1',
+    kelasNama: 'XII IPA 1',
+    status: 'Selesai',
+    startedAt: 1000,
+    extraMinutes: 0,
+    currentQuestionIndex: 0,
+    totalQuestions: 2,
+    answeredCount: 0,
+    questionOrder: ['q1', 'q3'],
+    optionOrders: {},
+    answers: {
+      q1: { pg: 'B' },
+      q3: { benarSalah: 'BENAR' },
+    },
+    tabViolations: 0,
+    violationLogs: [],
+    skorOtomatis: 0,
+    skorManual: {},
+    nilaiAkhir: 0,
+    perluKoreksiEsai: false,
+    lastHeartbeat: 1000,
+    cameraActive: false,
+    connectionState: 'online',
+  };
+
+  const resolved = resolveSessionScore(staleZeroSession, bank);
+  assert.equal(resolved.nilaiAkhir, 100);
+  assert.equal(resolved.skorOtomatis, 100);
+  assert.equal(resolved.answeredCount, 2);
+  assert.equal(resolved.needsSyncUpdate, true);
+
+  // Orphan session without bank keeps stored score (never zeroes out)
+  const orphanResolved = resolveSessionScore({ ...staleZeroSession, nilaiAkhir: 75, skorOtomatis: 75 }, null);
+  assert.equal(orphanResolved.nilaiAkhir, 75);
+  assert.equal(orphanResolved.needsSyncUpdate, false);
 });

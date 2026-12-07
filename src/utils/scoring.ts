@@ -1,6 +1,7 @@
 import type {
   ExamSession,
   OptionLetter,
+  QuestionBank,
   QuestionItem,
   StudentAnswerValue,
 } from '../types';
@@ -70,11 +71,13 @@ export function isQuestionAnswered(q: QuestionItem, ans?: StudentAnswerValue): b
   if (!ans) return false;
   switch (q.tipe) {
     case 'PG':
-      return Boolean(ans.pg);
+      return Boolean(ans.pg && String(ans.pg).trim());
     case 'PG_KOMPLEKS':
       return Array.isArray(ans.kompleks) && ans.kompleks.length > 0;
-    case 'BENAR_SALAH':
-      return ans.benarSalah === 'BENAR' || ans.benarSalah === 'SALAH';
+    case 'BENAR_SALAH': {
+      const normalized = typeof ans.benarSalah === 'string' ? ans.benarSalah.trim().toUpperCase() : '';
+      return normalized === 'BENAR' || normalized === 'SALAH';
+    }
     case 'MENJODOHKAN':
       return Boolean(
         ans.menjodohkan &&
@@ -101,13 +104,19 @@ export function gradeQuestionScore(
   }
 
   if (q.tipe === 'PG') {
-    const correct = Boolean(ans.pg && q.kunciPG && ans.pg === q.kunciPG);
+    const given = typeof ans.pg === 'string' ? ans.pg.trim().toUpperCase() : '';
+    const key = typeof q.kunciPG === 'string' ? q.kunciPG.trim().toUpperCase() : '';
+    const correct = Boolean(given && key && given === key);
     return { earned: correct ? max : 0, max, isAutoGraded: true, isCorrect: correct };
   }
 
   if (q.tipe === 'PG_KOMPLEKS') {
-    const expected = new Set(q.kunciKompleks ?? []);
-    const picked = new Set(ans.kompleks ?? []);
+    const expected = new Set(
+      (q.kunciKompleks ?? []).map((x) => String(x).trim().toUpperCase()).filter(Boolean)
+    );
+    const picked = new Set(
+      (ans.kompleks ?? []).map((x) => String(x).trim().toUpperCase()).filter(Boolean)
+    );
     if (expected.size === 0 || picked.size === 0) {
       return { earned: 0, max, isAutoGraded: true, isCorrect: false };
     }
@@ -128,7 +137,9 @@ export function gradeQuestionScore(
   }
 
   if (q.tipe === 'BENAR_SALAH') {
-    const correct = Boolean(ans.benarSalah && q.kunciBenarSalah && ans.benarSalah === q.kunciBenarSalah);
+    const given = typeof ans.benarSalah === 'string' ? ans.benarSalah.trim().toUpperCase() : '';
+    const key = typeof q.kunciBenarSalah === 'string' ? q.kunciBenarSalah.trim().toUpperCase() : '';
+    const correct = Boolean(given && key && given === key);
     return { earned: correct ? max : 0, max, isAutoGraded: true, isCorrect: correct };
   }
 
@@ -139,7 +150,7 @@ export function gradeQuestionScore(
     }
     let matches = 0;
     for (const pair of pairs) {
-      if ((ans.menjodohkan[pair.id] || '').trim() === pair.kanan.trim()) {
+      if ((ans.menjodohkan[pair.id] || '').trim().toLowerCase() === pair.kanan.trim().toLowerCase()) {
         matches++;
       }
     }
@@ -178,16 +189,21 @@ export function calculateSessionScore(
   answeredCount: number;
 } {
   const map = new Map(questions.map((q) => [q.id, q]));
+  const effectiveOrder =
+    questionOrder.length > 0
+      ? questionOrder
+      : Object.keys(answers ?? {}).filter((id) => map.has(id));
+
   let totalMax = 0;
   let autoEarned = 0;
   let manualEarned = 0;
   let needsEssay = false;
   let answeredCount = 0;
 
-  for (const qId of questionOrder) {
+  for (const qId of effectiveOrder) {
     const q = map.get(qId);
     if (!q) continue;
-    const ans = answers[qId];
+    const ans = answers?.[qId];
     if (isQuestionAnswered(q, ans)) answeredCount++;
 
     const res = gradeQuestionScore(q, ans);
@@ -195,7 +211,7 @@ export function calculateSessionScore(
     if (res.isAutoGraded) {
       autoEarned += res.earned;
     } else {
-      if (typeof skorManual[qId] === 'number') {
+      if (typeof skorManual?.[qId] === 'number') {
         manualEarned += Math.min(res.max, Math.max(0, skorManual[qId]));
       } else {
         needsEssay = true;
@@ -211,6 +227,60 @@ export function calculateSessionScore(
     nilaiAkhir: pct,
     perluKoreksiEsai: needsEssay,
     answeredCount,
+  };
+}
+
+export function resolveSessionScore(
+  session: ExamSession,
+  bank?: QuestionBank | null
+): {
+  skorOtomatis: number;
+  nilaiAkhir: number;
+  perluKoreksiEsai: boolean;
+  answeredCount: number;
+  needsSyncUpdate: boolean;
+} {
+  if (!bank || bank.questions.length === 0) {
+    return {
+      skorOtomatis: session.skorOtomatis,
+      nilaiAkhir: session.nilaiAkhir,
+      perluKoreksiEsai: session.perluKoreksiEsai,
+      answeredCount: session.answeredCount,
+      needsSyncUpdate: false,
+    };
+  }
+
+  const map = new Map(bank.questions.map((q) => [q.id, q]));
+  const hasMappedQuestion =
+    session.questionOrder.some((id) => map.has(id)) ||
+    Object.keys(session.answers ?? {}).some((id) => map.has(id));
+
+  if (!hasMappedQuestion) {
+    return {
+      skorOtomatis: session.skorOtomatis,
+      nilaiAkhir: session.nilaiAkhir,
+      perluKoreksiEsai: session.perluKoreksiEsai,
+      answeredCount: session.answeredCount,
+      needsSyncUpdate: false,
+    };
+  }
+
+  const calc = calculateSessionScore(
+    bank.questions,
+    session.questionOrder,
+    session.answers ?? {},
+    session.skorManual ?? {}
+  );
+
+  const needsSyncUpdate =
+    calc.nilaiAkhir !== session.nilaiAkhir ||
+    calc.skorOtomatis !== session.skorOtomatis ||
+    calc.answeredCount !== session.answeredCount ||
+    calc.perluKoreksiEsai !== session.perluKoreksiEsai;
+
+  return {
+    ...calc,
+    needsSyncUpdate,
   };
 }
 

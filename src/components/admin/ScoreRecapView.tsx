@@ -1,9 +1,12 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CheckCircle2,
   CheckSquare,
   Download,
   FileSpreadsheet,
+  MessageSquareText,
   Printer,
+  RefreshCw,
   Send,
   X,
 } from 'lucide-react';
@@ -13,7 +16,7 @@ import {
   exportToExcelFile,
   toCsvString,
 } from '../../utils/csvAndExport';
-import { calculateSessionScore } from '../../utils/scoring';
+import { calculateSessionScore, resolveSessionScore } from '../../utils/scoring';
 import {
   filterSchedulesForUser,
   filterSessionsForUser,
@@ -35,7 +38,9 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
     subjects,
     classes,
     banks,
+    feedbacks,
     patchSession,
+    flushPendingWrites,
     syncResultsToGoogleSheets,
   } = useCbtStore();
 
@@ -59,6 +64,16 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
   const [gradingSession, setGradingSession] = useState<ExamSession | null>(null);
   const [manualScores, setManualScores] = useState<Record<string, number>>({});
   const [syncMessage, setSyncMessage] = useState('');
+  const [reconcilingAll, setReconcilingAll] = useState(false);
+  const syncedScoreKeysRef = useRef<Set<string>>(new Set());
+
+  const feedbackBySessionId = useMemo(() => {
+    const map = new Map<string, (typeof feedbacks)[number]>();
+    feedbacks.forEach((f) => {
+      if (f.sessionId) map.set(f.sessionId, f);
+    });
+    return map;
+  }, [feedbacks]);
 
   const finishedSessions = useMemo(() => {
     return scopedSessions.filter((s) => {
@@ -70,9 +85,72 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
     });
   }, [filterJadwal, filterKelas, filterMapel, scopedSessions]);
 
-  const getKkmForSession = (s: ExamSession) => {
-    const sch = schedules.find((x) => x.id === s.scheduleId);
-    return sch?.kkm ?? 75;
+  const resolvedRows = useMemo(() => {
+    const scheduleMap = new Map(schedules.map((sch) => [sch.id, sch]));
+    const bankMap = new Map(banks.map((b) => [b.id, b]));
+    return finishedSessions.map((s) => {
+      const sch = scheduleMap.get(s.scheduleId);
+      const bank = sch ? bankMap.get(sch.bankId) : undefined;
+      const resolved = resolveSessionScore(s, bank);
+      return {
+        session: s,
+        kkm: sch?.kkm ?? 75,
+        resolved,
+        feedback: feedbackBySessionId.get(s.id) ?? null,
+      };
+    });
+  }, [banks, feedbackBySessionId, finishedSessions, schedules]);
+
+  const mismatchedCount = useMemo(
+    () => resolvedRows.filter((r) => r.resolved.needsSyncUpdate).length,
+    [resolvedRows]
+  );
+
+  // Auto-reconcile any finished session whose stored nilaiAkhir/answeredCount lags behind submitted answers
+  useEffect(() => {
+    const candidates = resolvedRows.filter((row) => {
+      if (!row.resolved.needsSyncUpdate) return false;
+      const key = `${row.session.id}:${row.resolved.nilaiAkhir}:${row.resolved.skorOtomatis}:${row.resolved.answeredCount}:${row.resolved.perluKoreksiEsai}`;
+      return !syncedScoreKeysRef.current.has(key);
+    });
+    if (candidates.length === 0) return;
+
+    candidates.forEach((row) => {
+      const key = `${row.session.id}:${row.resolved.nilaiAkhir}:${row.resolved.skorOtomatis}:${row.resolved.answeredCount}:${row.resolved.perluKoreksiEsai}`;
+      syncedScoreKeysRef.current.add(key);
+      void patchSession(row.session.id, {
+        answeredCount: row.resolved.answeredCount,
+        skorOtomatis: row.resolved.skorOtomatis,
+        nilaiAkhir: row.resolved.nilaiAkhir,
+        perluKoreksiEsai: row.resolved.perluKoreksiEsai,
+      });
+    });
+  }, [patchSession, resolvedRows]);
+
+  const handleManualReconcile = async () => {
+    setReconcilingAll(true);
+    try {
+      await flushPendingWrites();
+      let updatedCount = 0;
+      for (const row of resolvedRows) {
+        if (row.resolved.needsSyncUpdate) {
+          await patchSession(row.session.id, {
+            answeredCount: row.resolved.answeredCount,
+            skorOtomatis: row.resolved.skorOtomatis,
+            nilaiAkhir: row.resolved.nilaiAkhir,
+            perluKoreksiEsai: row.resolved.perluKoreksiEsai,
+          });
+          updatedCount++;
+        }
+      }
+      setSyncMessage(
+        updatedCount > 0
+          ? `Berhasil menyelaraskan dan menyimpan ulang ${updatedCount} nilai siswa ke server.`
+          : `Seluruh ${resolvedRows.length} nilai siswa sudah sesuai dan tersinkron dengan server.`
+      );
+    } finally {
+      setReconcilingAll(false);
+    }
   };
 
   const openEssayModal = (s: ExamSession) => {
@@ -95,6 +173,7 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
 
     await patchSession(gradingSession.id, {
       skorManual: manualScores,
+      answeredCount: scores.answeredCount,
       skorOtomatis: scores.skorOtomatis,
       nilaiAkhir: scores.nilaiAkhir,
       perluKoreksiEsai: scores.perluKoreksiEsai,
@@ -105,20 +184,17 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
   const handleExportCsv = () => {
     const csv = toCsvString(
       ['No Peserta', 'Nama Siswa', 'Kelas', 'Mata Pelajaran', 'Ujian', 'Nilai Akhir', 'KKM', 'Status', 'Pelanggaran Tab'],
-      finishedSessions.map((s) => {
-        const kkm = getKkmForSession(s);
-        return [
-          s.noPeserta,
-          s.namaSiswa,
-          s.kelasNama,
-          s.mapelNama,
-          s.scheduleJudul,
-          s.nilaiAkhir,
-          kkm,
-          s.nilaiAkhir >= kkm ? 'Tuntas' : 'Remedial',
-          s.tabViolations,
-        ];
-      })
+      resolvedRows.map(({ session: s, kkm, resolved }) => [
+        s.noPeserta,
+        s.namaSiswa,
+        s.kelasNama,
+        s.mapelNama,
+        s.scheduleJudul,
+        resolved.nilaiAkhir,
+        kkm,
+        resolved.nilaiAkhir >= kkm ? 'Tuntas' : 'Remedial',
+        s.tabViolations,
+      ])
     );
     downloadTextFile('rekap-nilai-cbt-nurul-hijrah.csv', csv);
   };
@@ -127,25 +203,29 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
     exportToExcelFile(
       'rekap-nilai-cbt-nurul-hijrah.xlsx',
       'Rekap Nilai',
-      finishedSessions.map((s) => {
-        const kkm = getKkmForSession(s);
-        return {
-          'No Peserta': s.noPeserta,
-          'Nama Siswa': s.namaSiswa,
-          Kelas: s.kelasNama,
-          'Mata Pelajaran': s.mapelNama,
-          'Judul Ujian': s.scheduleJudul,
-          'Nilai Akhir': s.nilaiAkhir,
-          KKM: kkm,
-          Status: s.nilaiAkhir >= kkm ? 'Tuntas' : 'Remedial',
-          'Pelanggaran Tab': s.tabViolations,
-        };
-      })
+      resolvedRows.map(({ session: s, kkm, resolved }) => ({
+        'No Peserta': s.noPeserta,
+        'Nama Siswa': s.namaSiswa,
+        Kelas: s.kelasNama,
+        'Mata Pelajaran': s.mapelNama,
+        'Judul Ujian': s.scheduleJudul,
+        'Nilai Akhir': resolved.nilaiAkhir,
+        KKM: kkm,
+        Status: resolved.nilaiAkhir >= kkm ? 'Tuntas' : 'Remedial',
+        'Pelanggaran Tab': s.tabViolations,
+      }))
     );
   };
 
   const handleSyncSheets = async () => {
-    const res = await syncResultsToGoogleSheets(finishedSessions);
+    const normalizedSessions = resolvedRows.map(({ session, resolved }) => ({
+      ...session,
+      answeredCount: resolved.answeredCount,
+      skorOtomatis: resolved.skorOtomatis,
+      nilaiAkhir: resolved.nilaiAkhir,
+      perluKoreksiEsai: resolved.perluKoreksiEsai,
+    }));
+    const res = await syncResultsToGoogleSheets(normalizedSessions);
     setSyncMessage(res.message);
   };
 
@@ -221,6 +301,23 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
+              data-testid="reconcile-scores-btn"
+              disabled={reconcilingAll}
+              onClick={() => void handleManualReconcile()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${reconcilingAll ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>
+                {mismatchedCount > 0
+                  ? `Selaraskan ${mismatchedCount} Nilai`
+                  : 'Sinkronkan Nilai'}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={handleExportExcel}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
@@ -250,6 +347,16 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
           </div>
         </div>
 
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 no-print">
+          <div className="inline-flex items-center gap-1.5 text-emerald-800 font-medium">
+            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>
+              Total {resolvedRows.length} nilai ujian selesai · Perhitungan nilai otomatis
+              diselaraskan dengan kunci jawaban terbaru
+            </span>
+          </div>
+        </div>
+
         {syncMessage && (
           <div className="mt-3 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-medium text-sky-900">
             {syncMessage}
@@ -270,30 +377,41 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {finishedSessions.length === 0 ? (
+              {resolvedRows.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-8 text-center text-slate-500">
                     Belum ada hasil ujian yang selesai dikumpulkan.
                   </td>
                 </tr>
               ) : (
-                finishedSessions.map((s) => {
-                  const kkm = getKkmForSession(s);
-                  const tuntas = s.nilaiAkhir >= kkm;
+                resolvedRows.map(({ session: s, kkm, resolved, feedback }) => {
+                  const tuntas = resolved.nilaiAkhir >= kkm;
                   return (
-                    <tr key={s.id} className="hover:bg-slate-50">
+                    <tr
+                      key={s.id}
+                      data-testid={`score-recap-row-${s.id}`}
+                      className="hover:bg-slate-50"
+                    >
                       <td className="py-3 px-3 font-mono text-xs text-slate-700">{s.noPeserta}</td>
-                      <td className="py-3 px-3 font-semibold text-slate-900">{s.namaSiswa}</td>
+                      <td className="py-3 px-3 font-semibold text-slate-900">
+                        <div>{s.namaSiswa}</div>
+                        <div className="text-[11px] font-normal text-slate-500 tabular-nums">
+                          Dijawab: {resolved.answeredCount}/{s.totalQuestions}
+                        </div>
+                      </td>
                       <td className="py-3 px-3 text-slate-700">{s.kelasNama}</td>
                       <td className="py-3 px-3">
                         <div className="font-medium text-slate-900">{s.mapelNama}</div>
                         <div className="text-xs text-slate-500">{s.scheduleJudul}</div>
                       </td>
-                      <td className="py-3 px-3 font-mono font-extrabold text-base tabular-nums text-slate-900">
-                        {s.nilaiAkhir}
+                      <td
+                        data-testid={`score-recap-value-${s.id}`}
+                        className="py-3 px-3 font-mono font-extrabold text-base tabular-nums text-slate-900"
+                      >
+                        {resolved.nilaiAkhir}
                       </td>
                       <td className="py-3 px-3 space-y-1">
-                        {s.perluKoreksiEsai ? (
+                        {resolved.perluKoreksiEsai ? (
                           <StatusBadge tone="blue" label="Perlu Koreksi Esai" />
                         ) : (
                           <StatusBadge
@@ -307,6 +425,14 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
                               tone="red"
                               label={`Auto-Submit (${s.tabViolations}x Pelanggaran)`}
                             />
+                          </div>
+                        )}
+                        {feedback && (
+                          <div>
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-900">
+                              <MessageSquareText className="h-3 w-3" aria-hidden="true" />
+                              <span>Masukan ({feedback.rating}/5)</span>
+                            </span>
                           </div>
                         )}
                       </td>

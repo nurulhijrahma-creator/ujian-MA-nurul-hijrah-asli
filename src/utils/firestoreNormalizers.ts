@@ -1,4 +1,6 @@
+import { normalizeProctorWarnings } from './proctorWarnings';
 import { sanitizeQuestionItem } from './richContent';
+export { normalizeStudentFeedback } from './studentFeedback';
 import type {
   ClassRoom,
   ExamSchedule,
@@ -185,6 +187,7 @@ export function normalizeSession(raw: Record<string, unknown>, docId: string): E
     answers,
     tabViolations: num(raw.tabViolations ?? raw.violations ?? raw.pelanggaranTab ?? raw.pelanggaran, 0),
     violationLogs: Array.isArray(raw.violationLogs) ? raw.violationLogs : [],
+    proctorWarnings: normalizeProctorWarnings(raw.proctorWarnings),
     skorOtomatis: num(raw.skorOtomatis ?? raw.skor, 0),
     skorManual:
       raw.skorManual && typeof raw.skorManual === 'object'

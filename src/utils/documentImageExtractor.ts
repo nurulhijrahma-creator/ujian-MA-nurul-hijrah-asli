@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import * as mammoth from 'mammoth';
 import * as pdfjsLib from 'pdfjs-dist';
+import * as XLSX from 'xlsx';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   compressImageDataUrl,
@@ -121,19 +122,34 @@ export async function extractHtmlFromDocxWithAllImages(arrayBuffer: ArrayBuffer)
       const xmlParagraphRefs: Array<{ text: string; rIds: string[] }> = [];
       const seenRIdsInXml: string[] = [];
 
+      const isInsideAlternateFallback = (el: Element): boolean => {
+        let cur: Element | null = el.parentElement;
+        while (cur) {
+          if (cur.localName === 'Fallback') return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+
       const paragraphs = Array.from(xmlDoc.getElementsByTagNameNS('*', 'p'));
       for (const p of paragraphs) {
-        // Collect <w:t> text inside this paragraph
         const textNodes = Array.from(p.getElementsByTagNameNS('*', 't'));
         const pText = textNodes.map((n) => n.textContent ?? '').join('').trim();
 
         const rIds: string[] = [];
         for (const blip of Array.from(p.getElementsByTagNameNS('*', 'blip'))) {
+          if (isInsideAlternateFallback(blip)) continue;
           const rId =
             blip.getAttribute('r:embed') ||
             blip.getAttribute('r:link') ||
-            blip.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'embed') ||
-            blip.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'link');
+            blip.getAttributeNS(
+              'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+              'embed'
+            ) ||
+            blip.getAttributeNS(
+              'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+              'link'
+            );
           if (rId && rIdToTarget.has(rId)) {
             rIds.push(rId);
             if (!seenRIdsInXml.includes(rId)) seenRIdsInXml.push(rId);
@@ -141,10 +157,14 @@ export async function extractHtmlFromDocxWithAllImages(arrayBuffer: ArrayBuffer)
         }
 
         for (const imgData of Array.from(p.getElementsByTagNameNS('*', 'imagedata'))) {
+          if (isInsideAlternateFallback(imgData)) continue;
           const rId =
             imgData.getAttribute('r:id') ||
             imgData.getAttribute('o:relid') ||
-            imgData.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+            imgData.getAttributeNS(
+              'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+              'id'
+            );
           if (rId && rIdToTarget.has(rId)) {
             rIds.push(rId);
             if (!seenRIdsInXml.includes(rId)) seenRIdsInXml.push(rId);
@@ -156,16 +176,8 @@ export async function extractHtmlFromDocxWithAllImages(arrayBuffer: ArrayBuffer)
         }
       }
 
-      // Check how many valid non-metafile images XML actually references vs what mammoth extracted
       const totalXmlRefs = xmlParagraphRefs.reduce((acc, p) => acc + p.rIds.length, 0);
       if (totalXmlRefs > mammothImageCount) {
-        // Mammoth skipped images (most commonly TextBoxes <w:txbxContent> or VML <v:imagedata>)
-        const missingParagraphs = xmlParagraphRefs.filter((p) => {
-          // Heuristic: if a paragraph has VML imagedata OR sits inside txbxContent, or if mammoth missed images globally
-          return p.rIds.length > 0;
-        });
-
-        // Build compressed data URLs for each target once
         const targetToDataUrl = new Map<string, string>();
         for (const rId of seenRIdsInXml) {
           const mediaPath = rIdToTarget.get(rId);
@@ -184,10 +196,25 @@ export async function extractHtmlFromDocxWithAllImages(arrayBuffer: ArrayBuffer)
           targetToDataUrl.set(mediaPath, compressed);
         }
 
-        // Only inject targets that were not already emitted inside mammoth's HTML (approximate via XML order vs emitted count)
-        const emittedUrls = new Set<string>();
+        // Count how many times each dataUrl was already emitted by mammoth vs expected in XML
+        const emittedCounts = new Map<string, number>();
         for (const m of html.matchAll(/<img\b[^>]*src="([^"]+)"/gi)) {
-          emittedUrls.add(m[1]);
+          emittedCounts.set(m[1], (emittedCounts.get(m[1]) ?? 0) + 1);
+        }
+
+        const expectedCounts = new Map<string, number>();
+        const orderedXmlTargets = xmlParagraphRefs.flatMap((p) =>
+          p.rIds.map((rId) => {
+            const dataUrl = targetToDataUrl.get(rIdToTarget.get(rId) ?? '') ?? '';
+            if (dataUrl) expectedCounts.set(dataUrl, (expectedCounts.get(dataUrl) ?? 0) + 1);
+            return { pText: p.text, dataUrl };
+          })
+        );
+
+        const remainingMissingCounts = new Map<string, number>();
+        for (const [url, exp] of expectedCounts.entries()) {
+          const have = emittedCounts.get(url) ?? 0;
+          if (exp > have) remainingMissingCounts.set(url, exp - have);
         }
 
         const htmlDoc = parser.parseFromString(`<div>${html}</div>`, 'text/html');
@@ -196,19 +223,11 @@ export async function extractHtmlFromDocxWithAllImages(arrayBuffer: ArrayBuffer)
           const allHtmlBlocks = Array.from(container.querySelectorAll('p, td, th, li'));
           let injectedCount = 0;
 
-          // Map extra images whose target dataUrl isn't yet in mammoth's HTML OR beyond mammoth's extracted count
-          const orderedXmlTargets = missingParagraphs.flatMap((p) =>
-            p.rIds.map((rId) => ({
-              pText: p.text,
-              dataUrl: targetToDataUrl.get(rIdToTarget.get(rId) ?? '') ?? '',
-            }))
-          );
-
-          // Skip the first N valid targets already emitted by mammoth when counts mismatch only by VML/TextBox
           for (const item of orderedXmlTargets) {
             if (!item.dataUrl) continue;
-            if (emittedUrls.has(item.dataUrl)) continue;
-            // Avoid duplicating an image already emitted by mammoth at matching text paragraph if that block already has <img>
+            const leftToInject = remainingMissingCounts.get(item.dataUrl) ?? 0;
+            if (leftToInject <= 0) continue;
+
             const normTargetText = normalizeTextForMatch(item.pText);
             const matchedBlock = normTargetText
               ? allHtmlBlocks.find((el) => {
@@ -235,7 +254,7 @@ export async function extractHtmlFromDocxWithAllImages(arrayBuffer: ArrayBuffer)
               pWrap.appendChild(imgEl);
               container.appendChild(pWrap);
             }
-            emittedUrls.add(item.dataUrl);
+            remainingMissingCounts.set(item.dataUrl, leftToInject - 1);
             injectedCount++;
             totalImageCount++;
           }
@@ -540,4 +559,252 @@ export async function extractTaggedTextFromPdf(arrayBuffer: ArrayBuffer): Promis
     taggedText: pageBlocks.filter(Boolean).join('\n\n'),
     embeddedImages,
   };
+}
+
+function resolveZipRelativePath(baseDir: string, target: string): string {
+  if (target.startsWith('/')) return target.slice(1);
+  const parts = `${baseDir}/${target}`.split('/');
+  const resolved: string[] = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') resolved.pop();
+    else resolved.push(part);
+  }
+  return resolved.join('/');
+}
+
+/**
+ * Extracts a 2D spreadsheet grid from .xlsx/.xls AND extracts embedded floating Excel images
+ * from xl/drawings/drawing*.xml, mapping each picture directly into [[IMG_N]] at its anchor (row, col).
+ */
+export async function extractGridFromXlsxWithImages(arrayBuffer: ArrayBuffer): Promise<{
+  grid: string[][];
+  embeddedImages: string[];
+}> {
+  const wb = XLSX.read(arrayBuffer, { type: 'array' });
+  const sheetName =
+    wb.SheetNames.find((name) => {
+      const sheet = wb.Sheets[name];
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+      return rows.some((r) => Array.isArray(r) && r.some((c) => String(c ?? '').trim() !== ''));
+    }) ?? wb.SheetNames[0];
+
+  const ws = wb.Sheets[sheetName];
+  const rawGrid = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+  const grid: string[][] = rawGrid.map((row) =>
+    Array.isArray(row) ? row.map((cell) => String(cell ?? '').trim()) : []
+  );
+  const embeddedImages: string[] = [];
+
+  try {
+    const zip = await JSZip.loadAsync(arrayBuffer);
+    const parser = typeof DOMParser !== 'undefined' ? new DOMParser() : null;
+    if (parser && zip.file('xl/workbook.xml')) {
+      const sheetIdx = Math.max(0, wb.SheetNames.indexOf(sheetName));
+      const sheetXmlPath = `xl/worksheets/sheet${sheetIdx + 1}.xml`;
+      const sheetRelsPath = `xl/worksheets/_rels/sheet${sheetIdx + 1}.xml.rels`;
+      const sheetRelsText = await zip.file(sheetRelsPath)?.async('text');
+
+      if (sheetRelsText) {
+        const sheetRelsDoc = parser.parseFromString(sheetRelsText, 'application/xml');
+        const drawingPaths: string[] = [];
+        for (const rel of Array.from(sheetRelsDoc.getElementsByTagName('Relationship'))) {
+          const type = rel.getAttribute('Type') ?? '';
+          const target = rel.getAttribute('Target') ?? '';
+          if (type.includes('/drawing') && target) {
+            drawingPaths.push(resolveZipRelativePath('xl/worksheets', target));
+          }
+        }
+
+        for (const drawingPath of drawingPaths) {
+          const drawingText = await zip.file(drawingPath)?.async('text');
+          const drawingFile = drawingPath.split('/').pop() ?? '';
+          const drawingDir = drawingPath.slice(0, drawingPath.lastIndexOf('/'));
+          const drawingRelsPath = `${drawingDir}/_rels/${drawingFile}.rels`;
+          const drawingRelsText = await zip.file(drawingRelsPath)?.async('text');
+          if (!drawingText || !drawingRelsText) continue;
+
+          const relsDoc = parser.parseFromString(drawingRelsText, 'application/xml');
+          const rIdToMedia = new Map<string, string>();
+          for (const rel of Array.from(relsDoc.getElementsByTagName('Relationship'))) {
+            const id = rel.getAttribute('Id') ?? '';
+            const target = rel.getAttribute('Target') ?? '';
+            if (id && target) {
+              rIdToMedia.set(id, resolveZipRelativePath(drawingDir, target));
+            }
+          }
+
+          const drawingDoc = parser.parseFromString(drawingText, 'application/xml');
+          const anchors = [
+            ...Array.from(drawingDoc.getElementsByTagNameNS('*', 'twoCellAnchor')),
+            ...Array.from(drawingDoc.getElementsByTagNameNS('*', 'oneCellAnchor')),
+          ];
+
+          for (const anchor of anchors) {
+            const fromEl = anchor.getElementsByTagNameNS('*', 'from')[0];
+            if (!fromEl) continue;
+            const colEl = fromEl.getElementsByTagNameNS('*', 'col')[0];
+            const rowEl = fromEl.getElementsByTagNameNS('*', 'row')[0];
+            const col = parseInt(colEl?.textContent ?? '', 10);
+            const row = parseInt(rowEl?.textContent ?? '', 10);
+            if (Number.isNaN(col) || Number.isNaN(row)) continue;
+
+            const blip = anchor.getElementsByTagNameNS('*', 'blip')[0];
+            const rId =
+              blip?.getAttribute('r:embed') ||
+              blip?.getAttributeNS(
+                'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+                'embed'
+              );
+            if (!rId) continue;
+
+            const mediaPath = rIdToMedia.get(rId);
+            if (!mediaPath) continue;
+            const fileEntry = zip.file(mediaPath);
+            if (!fileEntry) continue;
+
+            const bytes = await fileEntry.async('uint8array');
+            const mime = detectImageMimeFromBytes(bytes) ?? guessMimeFromFilename(mediaPath);
+            if (!mime || mime === 'image/x-wmf' || mime === 'image/x-emf') continue;
+
+            const rawDataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
+            const compressed = await compressImageDataUrl(rawDataUrl, 720, 0.74, 92_000);
+            const imgIdx = embeddedImages.length;
+            embeddedImages.push(compressed);
+
+            while (grid.length <= row) grid.push([]);
+            while (grid[row].length <= col) grid[row].push('');
+            grid[row][col] = `${grid[row][col]} [[IMG_${imgIdx}]]`.trim();
+          }
+        }
+      }
+      void sheetXmlPath;
+    }
+  } catch {
+    // ZIP inspection is additive; sheet cell values remain intact
+  }
+
+  return { grid, embeddedImages };
+}
+
+/**
+ * Extracts HTML & compressed images from Word-saved .doc files that use MHTML (Single File Web Page)
+ * or Word 2003 XML (<w:binData>). Legacy binary OLE2 (.doc) files throw an actionable Indonesian guide.
+ */
+export async function extractContentFromLegacyDoc(arrayBuffer: ArrayBuffer): Promise<{
+  html: string;
+  imageCount: number;
+}> {
+  const bytes = new Uint8Array(arrayBuffer);
+  // OLE2 compound file magic bytes: D0 CF 11 E0 A1 B1 1A E1
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0
+  ) {
+    throw new Error(
+      'File .doc biner (Word 97–2003) tidak dapat dibuka langsung di browser. Simpan ulang sebagai .docx di Microsoft Word atau salin-tempel langsung ke tab Smart Paste.'
+    );
+  }
+
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+
+  // Case 1: MHTML Word document ("MIME-Version: 1.0" + multipart boundary)
+  const boundaryMatch = text.match(/boundary=["']?([^"'\r\n;]+)["']?/i);
+  if (/MIME-Version:/i.test(text) && boundaryMatch) {
+    const boundary = boundaryMatch[1];
+    const parts = text.split(`--${boundary}`);
+    let htmlPart = '';
+    const partUrlMap = new Map<string, string>();
+
+    for (const part of parts) {
+      const splitIdx = part.search(/\r?\n\r?\n/);
+      if (splitIdx === -1) continue;
+      const headers = part.slice(0, splitIdx);
+      let body = part.slice(splitIdx).replace(/^\r?\n\r?\n/, '');
+      const contentType = headers.match(/Content-Type:\s*([^\r\n;]+)/i)?.[1]?.trim() ?? '';
+      const encoding = headers.match(/Content-Transfer-Encoding:\s*([^\r\n]+)/i)?.[1]?.trim() ?? '';
+      const location = headers.match(/Content-Location:\s*([^\r\n]+)/i)?.[1]?.trim() ?? '';
+      const contentId = headers.match(/Content-ID:\s*<?([^>\r\n]+)>?/i)?.[1]?.trim() ?? '';
+
+      if (contentType.toLowerCase().includes('text/html') && !htmlPart) {
+        if (encoding.toLowerCase() === 'quoted-printable') {
+          body = body
+            .replace(/=\r?\n/g, '')
+            .replace(/=([0-9A-F]{2})/gi, (_m, hex: string) =>
+              String.fromCharCode(parseInt(hex, 16))
+            );
+        } else if (encoding.toLowerCase() === 'base64') {
+          try {
+            body = atob(body.replace(/\s+/g, ''));
+          } catch {
+            // keep raw
+          }
+        }
+        htmlPart = body;
+      } else if (contentType.toLowerCase().startsWith('image/')) {
+        const cleanB64 = body.replace(/\s+/g, '');
+        const rawDataUrl = `data:${contentType};base64,${cleanB64}`;
+        const compressed = await compressImageDataUrl(rawDataUrl, 720, 0.74, 92_000);
+        if (location) {
+          partUrlMap.set(location, compressed);
+          const basename = location.split('/').pop();
+          if (basename) partUrlMap.set(basename, compressed);
+        }
+        if (contentId) {
+          partUrlMap.set(`cid:${contentId}`, compressed);
+        }
+      }
+    }
+
+    if (htmlPart) {
+      let resolvedCount = 0;
+      const resolvedHtml = htmlPart.replace(
+        /<(?:img|v:imagedata)\b[^>]*(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*\/?>/gi,
+        (full, d1: string, d2: string, d3: string) => {
+          const src = (d1 ?? d2 ?? d3 ?? '').trim();
+          const base = src.split('/').pop() ?? '';
+          const mapped = partUrlMap.get(src) ?? partUrlMap.get(base);
+          if (mapped) {
+            resolvedCount++;
+            return `<img src="${escapeHtmlAttr(mapped)}" alt="Gambar dokumen" />`;
+          }
+          return full;
+        }
+      );
+      return { html: resolvedHtml, imageCount: resolvedCount };
+    }
+  }
+
+  // Case 2: Word 2003 XML (<w:wordDocument> with <w:binData>)
+  if (/<(?:w:)?wordDocument\b/i.test(text) || /<w:binData\b/i.test(text)) {
+    const binMap = new Map<string, string>();
+    for (const m of text.matchAll(/<w:binData\b[^>]*w:name=["']([^"']+)["'][^>]*>([\s\S]*?)<\/w:binData>/gi)) {
+      const name = m[1];
+      const b64 = m[2].replace(/\s+/g, '');
+      const mime = guessMimeFromFilename(name) ?? 'image/png';
+      if (mime === 'image/x-wmf' || mime === 'image/x-emf') continue;
+      const compressed = await compressImageDataUrl(`data:${mime};base64,${b64}`, 720, 0.74, 92_000);
+      binMap.set(name, compressed);
+    }
+    let resolvedCount = 0;
+    const htmlWithImgs = text.replace(
+      /<v:imagedata\b[^>]*src=["']([^"']+)["'][^>]*\/?>/gi,
+      (full, src: string) => {
+        const mapped = binMap.get(src) ?? binMap.get(src.replace(/^wordml:\/\//i, ''));
+        if (mapped) {
+          resolvedCount++;
+          return `<img src="${escapeHtmlAttr(mapped)}" alt="Gambar dokumen" />`;
+        }
+        return full;
+      }
+    );
+    return { html: htmlWithImgs, imageCount: resolvedCount };
+  }
+
+  // Case 3: HTML disguised as .doc (common from web/Moodle exports)
+  const { html, imageCount } = await extractHtmlWithCompressedImages(text);
+  return { html, imageCount };
 }

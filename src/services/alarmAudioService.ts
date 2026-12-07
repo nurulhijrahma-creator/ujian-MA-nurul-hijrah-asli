@@ -299,3 +299,44 @@ export function getExamAlarmTriggerCount(): number {
 export function resetExamAlarmTriggerCountForTest(): void {
   state.triggerCount = 0;
 }
+
+/**
+ * Memainkan nada peringatan singkat dua-nada saat pengawas mengirim teguran langsung
+ * ke siswa tanpa mengganggu status alarm darurat anti-kecurangan.
+ */
+export function playProctorWarningChime(): void {
+  const ctx = ensureAudioContext();
+  if (ctx && state.masterGain) {
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    try {
+      const now = ctx.currentTime;
+      const playNote = (freq: number, startOffset: number, duration: number) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, now + startOffset);
+        gain.gain.setValueAtTime(0.001, now + startOffset);
+        gain.gain.exponentialRampToValueAtTime(0.55, now + startOffset + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + duration);
+        osc.connect(gain);
+        gain.connect(state.masterGain!);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + duration + 0.02);
+      };
+      playNote(987.77, 0, 0.16);
+      playNote(1318.51, 0.18, 0.24);
+    } catch {
+      // ignore WebAudio errors in headless environments
+    }
+  }
+
+  if (!state.playing && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate([180, 90, 220]);
+    } catch {
+      // ignore vibration unsupported error
+    }
+  }
+}

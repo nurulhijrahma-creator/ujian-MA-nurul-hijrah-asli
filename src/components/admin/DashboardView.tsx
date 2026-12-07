@@ -6,12 +6,15 @@ import {
   Database,
   FileText,
   Library,
+  MessageSquareText,
   ShieldCheck,
   Users,
 } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
+import { summarizeFeedbackStats } from '../../utils/studentFeedback';
 import {
   filterBanksForUser,
+  filterFeedbacksForUser,
   filterSchedulesForUser,
   filterSessionsForUser,
   getTeacherSubjectLabel,
@@ -33,7 +36,7 @@ interface DashboardViewProps {
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({ currentUser, onNavigate }) => {
-  const { users, subjects, banks, schedules, sessions, dbStatus } = useCbtStore();
+  const { users, subjects, banks, schedules, sessions, feedbacks, dbStatus } = useCbtStore();
 
   const isGuru = currentUser.role === 'guru';
   const teacherSubjectLabel = isGuru ? getTeacherSubjectLabel(currentUser, subjects) : '';
@@ -41,6 +44,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ currentUser, onNav
   const scopedBanks = filterBanksForUser(banks, currentUser, subjects);
   const scopedSchedules = filterSchedulesForUser(schedules, currentUser, subjects);
   const scopedSessions = filterSessionsForUser(sessions, schedules, currentUser, subjects);
+  const scopedFeedbacks = filterFeedbacksForUser(feedbacks, schedules, currentUser, subjects);
+  const feedbackStats = summarizeFeedbackStats(scopedFeedbacks, currentUser.role);
 
   const totalGuru = users.filter((u) => u.role === 'guru').length;
   const totalMapel = scopedSubjects.length;
@@ -328,6 +333,37 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ currentUser, onNav
                   Pengaturan Koneksi Database
                 </button>
               )}
+            </div>
+          </section>
+
+          <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <MessageSquareText className="h-5 w-5 text-emerald-700" aria-hidden="true" />
+                <h3 className="text-base font-bold text-slate-900">Masukan Siswa</h3>
+              </div>
+              {feedbackStats.unreadCount > 0 && (
+                <StatusBadge tone="yellow" label={`${feedbackStats.unreadCount} Baru`} />
+              )}
+            </div>
+            <div className="mt-4 space-y-2.5 text-sm">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Total Masukan</span>
+                <span className="font-bold text-slate-900 tabular-nums">{feedbackStats.total}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Rata-Rata Rating</span>
+                <span className="font-bold text-amber-600 tabular-nums">
+                  {feedbackStats.avgRating} / 5
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('masukan_siswa')}
+                className="mt-2 w-full rounded-lg bg-[#047857] py-2 text-xs font-semibold text-white hover:bg-[#065f46]"
+              >
+                Buka Masukan &amp; Pendapat Siswa
+              </button>
             </div>
           </section>
         </aside>

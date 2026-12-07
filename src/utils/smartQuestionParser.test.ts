@@ -4,6 +4,7 @@ import {
   parseRawTextToQuestions,
   parseDocxHtmlToQuestions,
   parseRecordsToQuestions,
+  parseSpreadsheetGridToQuestions,
 } from './smartQuestionParser';
 
 test('parses messy copy-paste text with mixed numbering, inline keys, and bottom answer key block', () => {
@@ -198,4 +199,50 @@ test('handles image-only question stems cleanly without spilling options into pe
   assert.equal(drafts[0].question.gambarUrl, 'data:image/png;base64,ONLYIMG');
   assert.equal(drafts[0].question.pertanyaan, '[Soal Bergambar]');
   assert.equal(drafts[0].question.kunciPG, 'A');
+});
+
+test('parses No | Jenis | Isi | Jawaban Word table & Excel grid format with stem and option images', () => {
+  const wordTableHtml = `
+    <table>
+      <tr><td colspan="4">Form Import Soal Pilihan Ganda berdasarkan Topik yang dipilih</td></tr>
+      <tr><td colspan="4">Jawaban diisi dengan angka 1 untuk jawaban benar, 0 untuk jawaban salah</td></tr>
+      <tr><th>No</th><th>Jenis</th><th>Isi</th><th>Jawaban</th></tr>
+      <tr><td></td><td>SOAL</td><td>Perintah berlomba dalam kebaikan terdapat pada ayat... <img src="data:image/png;base64,STEMWORD" /></td><td></td></tr>
+      <tr><td></td><td>JAWABAN</td><td>Wa anzalna ilaikal kitaba</td><td>0</td></tr>
+      <tr><td>1</td><td>JAWABAN</td><td>Fastabiqul khairat <img src="data:image/jpeg;base64,OPTBWORD" /></td><td>1</td></tr>
+      <tr><td></td><td>JAWABAN</td><td><img src="data:image/png;base64,OPTCWORD" /></td><td>0</td></tr>
+      <tr><td></td><td>SOAL</td><td>Pilih dua jawaban yang benar!</td><td></td></tr>
+      <tr><td></td><td>JAWABAN</td><td>Opsi satu</td><td>1</td></tr>
+      <tr><td>2</td><td>JAWABAN</td><td>Opsi dua</td><td>0</td></tr>
+      <tr><td></td><td>JAWABAN</td><td>Opsi tiga</td><td>1</td></tr>
+    </table>
+  `;
+  const wordDrafts = parseDocxHtmlToQuestions(wordTableHtml);
+  assert.equal(wordDrafts.length, 2);
+  assert.equal(wordDrafts[0].question.tipe, 'PG');
+  assert.equal(wordDrafts[0].question.kunciPG, 'B');
+  assert.equal(wordDrafts[0].question.gambarUrl, 'data:image/png;base64,STEMWORD');
+  assert.equal(wordDrafts[0].question.opsi?.B, 'Fastabiqul khairat');
+  assert.equal(wordDrafts[0].question.opsiImages?.B, 'data:image/jpeg;base64,OPTBWORD');
+  assert.equal(wordDrafts[0].question.opsiImages?.C, 'data:image/png;base64,OPTCWORD');
+  assert.equal(wordDrafts[1].question.tipe, 'PG_KOMPLEKS');
+  assert.deepEqual(wordDrafts[1].question.kunciKompleks, ['A', 'C']);
+
+  const excelGrid = [
+    ['Form Import Soal Pilihan Ganda berdasarkan Topik yang dipilih', '', '', ''],
+    ['Cell yang berwarna kuning tidak perlu diisi', '', '', ''],
+    ['No', 'Jenis', 'Isi', 'Jawaban'],
+    ['', 'SOAL', 'Perhatikan gambar berikut [[IMG_0]]', ''],
+    ['', 'JAWABAN', 'Pilihan salah', '0'],
+    ['1', 'JAWABAN', '[[IMG_1]]', '1'],
+  ];
+  const gridDrafts = parseSpreadsheetGridToQuestions(excelGrid, [
+    'data:image/png;base64,XLSSTEM',
+    'data:image/png;base64,XLSOPTB',
+  ]);
+  assert.equal(gridDrafts.length, 1);
+  assert.equal(gridDrafts[0].question.pertanyaan, 'Perhatikan gambar berikut');
+  assert.equal(gridDrafts[0].question.gambarUrl, 'data:image/png;base64,XLSSTEM');
+  assert.equal(gridDrafts[0].question.opsiImages?.B, 'data:image/png;base64,XLSOPTB');
+  assert.equal(gridDrafts[0].question.kunciPG, 'B');
 });

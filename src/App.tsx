@@ -17,6 +17,7 @@ import { LiveMonitoringView } from './components/admin/LiveMonitoringView';
 import { GoogleSheetsView } from './components/admin/GoogleSheetsView';
 import { DatabaseSettingsView } from './components/admin/DatabaseSettingsView';
 import { AdminAccountView } from './components/admin/AdminAccountView';
+import { StudentFeedbackView } from './components/admin/StudentFeedbackView';
 import { readActiveExamLock, saveActiveExamLock } from './utils/examSecurity';
 import type { ExamSchedule, ExamSession, UserAccount } from './types';
 
@@ -148,6 +149,7 @@ function AppRouter() {
         {effectiveMenu === 'rekap_nilai' && <ScoreRecapView currentUser={liveAdminUser} />}
         {effectiveMenu === 'analisis_nilai' && <ScoreAnalysisView currentUser={liveAdminUser} />}
         {effectiveMenu === 'live_monitoring' && <LiveMonitoringView currentUser={liveAdminUser} />}
+        {effectiveMenu === 'masukan_siswa' && <StudentFeedbackView currentUser={liveAdminUser} />}
         {effectiveMenu === 'google_sheets' && <GoogleSheetsView />}
         {effectiveMenu === 'koneksi_db' && <DatabaseSettingsView />}
         {effectiveMenu === 'akun_admin' && (

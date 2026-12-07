@@ -1,19 +1,31 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BellRing,
   Camera,
+  CheckCheck,
   Clock,
+  Megaphone,
   Printer,
   RotateCcw,
+  Send,
   StopCircle,
   Trash2,
+  Users,
   Video,
+  X,
 } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
 import {
   buildMonitoringLogSummary,
   exportMonitoringLogsPdf,
 } from '../../utils/monitoringLogPdf';
+import { resolveSessionScore } from '../../utils/scoring';
+import {
+  PROCTOR_WARNING_PRESETS,
+  getActiveExamSessions,
+  summarizeWarningStatus,
+} from '../../utils/proctorWarnings';
 import {
   filterSchedulesForUser,
   filterSessionsForUser,
@@ -29,12 +41,15 @@ interface LiveMonitoringViewProps {
 
 export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentUser }) => {
   const {
+    banks,
     sessions,
     schedules,
     subjects,
     surveillance,
     webrtcSignals,
     patchSession,
+    sendProctorWarning,
+    sendBulkProctorWarnings,
     deleteSession,
     upsertWebRtcSignal,
     cleanupOldSurveillance,
@@ -60,12 +75,22 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
 
   const [filterScheduleId, setFilterScheduleId] = useState('');
   const [cleanupMsg, setCleanupMsg] = useState('');
+  const [warningModal, setWarningModal] = useState<
+    { mode: 'single'; session: ExamSession } | { mode: 'all' } | null
+  >(null);
+  const [warningMessage, setWarningMessage] = useState('');
+  const [warningError, setWarningError] = useState<string | null>(null);
+  const [sendingWarning, setSendingWarning] = useState(false);
   const [liveStreams, setLiveStreams] = useState<Record<string, MediaStream>>({});
   const peersRef = useRef<Record<string, RTCPeerConnection>>({});
 
   const visibleSessions = useMemo(
     () => scopedSessions.filter((s) => !filterScheduleId || s.scheduleId === filterScheduleId),
     [filterScheduleId, scopedSessions]
+  );
+  const activeVisibleSessions = useMemo(
+    () => getActiveExamSessions(visibleSessions),
+    [visibleSessions]
   );
 
   const selectedScheduleLabel = useMemo(
@@ -157,9 +182,23 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
   }, []);
 
   const handleForceFinish = async (s: ExamSession) => {
+    const sch = schedules.find((x) => x.id === s.scheduleId);
+    const bank = sch ? banks.find((b) => b.id === sch.bankId) : undefined;
+    const scores = resolveSessionScore(s, bank);
     await patchSession(s.id, {
       status: 'Selesai',
       finishedAt: Date.now(),
+      answers: s.answers,
+      questionOrder: s.questionOrder,
+      optionOrders: s.optionOrders,
+      totalQuestions: s.totalQuestions,
+      skorManual: s.skorManual,
+      answeredCount: scores.answeredCount,
+      skorOtomatis: scores.skorOtomatis,
+      nilaiAkhir: scores.nilaiAkhir,
+      perluKoreksiEsai: scores.perluKoreksiEsai,
+      cameraActive: false,
+      lastHeartbeat: Date.now(),
     });
   };
 
@@ -190,6 +229,64 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
     setCleanupMsg(
       `PDF ringkasan log pengawasan (${summary.totalStudents} peserta, ${summary.totalViolations} pelanggaran) berhasil diunduh: ${fileName}`
     );
+  };
+
+  const openSingleWarningModal = (session: ExamSession) => {
+    setWarningModal({ mode: 'single', session });
+    setWarningMessage('');
+    setWarningError(null);
+  };
+
+  const openBulkWarningModal = () => {
+    setWarningModal({ mode: 'all' });
+    setWarningMessage('');
+    setWarningError(null);
+  };
+
+  const handleSendWarning = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!warningModal) return;
+    const trimmed = warningMessage.trim();
+    if (!trimmed) {
+      setWarningError('Pesan teguran wajib diisi sebelum dikirim.');
+      return;
+    }
+
+    setSendingWarning(true);
+    setWarningError(null);
+    try {
+      const payload = {
+        message: trimmed,
+        senderName: currentUser.nama,
+        senderRole: currentUser.role,
+      };
+      if (warningModal.mode === 'single') {
+        const sent = await sendProctorWarning(warningModal.session.id, payload);
+        if (!sent) {
+          setWarningError('Peserta sudah tidak dalam status Mengerjakan.');
+          return;
+        }
+        setCleanupMsg(
+          `Teguran real-time berhasil dikirim ke ${warningModal.session.namaSiswa} (${warningModal.session.kelasNama}).`
+        );
+      } else {
+        const targetIds = activeVisibleSessions.map((s) => s.id);
+        const { sentCount } = await sendBulkProctorWarnings(targetIds, payload);
+        if (sentCount === 0) {
+          setWarningError('Tidak ada peserta aktif yang sedang mengerjakan ujian.');
+          return;
+        }
+        setCleanupMsg(
+          `Teguran serentak berhasil disinkronkan secara real-time ke ${sentCount} peserta yang sedang mengerjakan ujian.`
+        );
+      }
+      setWarningModal(null);
+      setWarningMessage('');
+    } catch (err) {
+      setWarningError(err instanceof Error ? err.message : 'Gagal mengirim teguran.');
+    } finally {
+      setSendingWarning(false);
+    }
   };
 
   const totalStorageKb = Math.round(
@@ -230,6 +327,16 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
         </div>
 
         <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            data-testid="warn-all-active-btn"
+            disabled={activeVisibleSessions.length === 0}
+            onClick={openBulkWarningModal}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700 shadow-sm disabled:opacity-45 disabled:cursor-not-allowed"
+          >
+            <Megaphone className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Tegur Semua Aktif ({activeVisibleSessions.length})</span>
+          </button>
           <button
             type="button"
             onClick={handlePrintLogs}
@@ -292,91 +399,132 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {visibleSessions.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-50 align-top">
-                    <td className="py-3 px-3">
-                      <div className="font-semibold text-slate-900">{s.namaSiswa}</div>
-                      <div className="font-mono text-xs text-slate-500">{s.noPeserta}</div>
-                    </td>
-                    <td className="py-3 px-3">
-                      <div className="text-slate-800 font-medium">{s.mapelNama}</div>
-                      <div className="text-xs text-slate-500">{s.kelasNama}</div>
-                    </td>
-                    <td className="py-3 px-3 tabular-nums font-semibold text-slate-800">
-                      {s.answeredCount} / {s.totalQuestions} soal
-                      {s.extraMinutes > 0 && (
-                        <span className="ml-1.5 text-xs text-emerald-700">+{s.extraMinutes}m</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 space-y-1.5 max-w-xs">
-                      <StatusBadge
-                        tone={s.tabViolations > 0 ? 'red' : 'green'}
-                        label={`${s.tabViolations}x pindah tab`}
-                      />
-                      {(s.violationLogs?.length ?? 0) > 0 && (
-                        <ul className="space-y-1 text-[11px] text-rose-800 bg-rose-50/70 border border-rose-100 rounded-md p-2 max-h-24 overflow-y-auto">
-                          {s.violationLogs.slice(-3).map((v, idx) => (
-                            <li key={`${v.timestamp}_${idx}`} className="flex items-start gap-1">
-                              <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0 text-rose-600" aria-hidden="true" />
-                              <span>
-                                <span className="font-mono">
-                                  {new Date(v.timestamp).toLocaleTimeString('id-ID', {
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                    second: '2-digit',
-                                  })}
-                                </span>{' '}
-                                — {v.reason}
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 space-y-1">
-                      <StatusBadge
-                        tone={
-                          s.status === 'Mengerjakan'
-                            ? 'blue'
-                            : s.status === 'Selesai'
-                              ? 'green'
-                              : 'red'
-                        }
-                        label={s.status}
-                      />
-                      <div className="text-xs text-slate-500">
-                        {s.connectionState === 'online' ? 'Online' : 'Lokal/Terputus'}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-right whitespace-nowrap space-x-1.5">
-                      {s.status === 'Mengerjakan' && (
-                        <>
+                {visibleSessions.map((s) => {
+                  const warningSummary = summarizeWarningStatus(s.proctorWarnings);
+                  return (
+                    <tr key={s.id} data-testid={`monitoring-row-${s.id}`} className="hover:bg-slate-50 align-top">
+                      <td className="py-3 px-3">
+                        <div className="font-semibold text-slate-900">{s.namaSiswa}</div>
+                        <div className="font-mono text-xs text-slate-500">{s.noPeserta}</div>
+                      </td>
+                      <td className="py-3 px-3">
+                        <div className="text-slate-800 font-medium">{s.mapelNama}</div>
+                        <div className="text-xs text-slate-500">{s.kelasNama}</div>
+                      </td>
+                      <td className="py-3 px-3 tabular-nums font-semibold text-slate-800">
+                        {s.answeredCount} / {s.totalQuestions} soal
+                        {s.extraMinutes > 0 && (
+                          <span className="ml-1.5 text-xs text-emerald-700">+{s.extraMinutes}m</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 space-y-1.5 max-w-xs">
+                        <div className="flex flex-wrap gap-1.5">
+                          <StatusBadge
+                            tone={s.tabViolations > 0 ? 'red' : 'green'}
+                            label={`${s.tabViolations}x pindah tab`}
+                          />
+                          {warningSummary.total > 0 && (
+                            <span
+                              data-testid={`warning-status-${s.id}`}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                                warningSummary.unreadCount > 0
+                                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              }`}
+                            >
+                              {warningSummary.unreadCount > 0 ? (
+                                <BellRing className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <CheckCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              )}
+                              <span>{warningSummary.latestStatusLabel}</span>
+                            </span>
+                          )}
+                        </div>
+                        {warningSummary.latest && (
+                          <div className="bg-amber-50/70 border border-amber-200 rounded-md px-2.5 py-1.5">
+                            <p className="text-[11px] leading-snug text-amber-900 line-clamp-2">
+                              <strong>Teguran terakhir:</strong> {warningSummary.latest.message}
+                            </p>
+                          </div>
+                        )}
+                        {(s.violationLogs?.length ?? 0) > 0 && (
+                          <ul className="space-y-1 text-[11px] text-rose-800 bg-rose-50/70 border border-rose-100 rounded-md p-2 max-h-24 overflow-y-auto">
+                            {s.violationLogs.slice(-3).map((v, idx) => (
+                              <li key={`${v.timestamp}_${idx}`} className="flex items-start gap-1">
+                                <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0 text-rose-600" aria-hidden="true" />
+                                <span>
+                                  <span className="font-mono">
+                                    {new Date(v.timestamp).toLocaleTimeString('id-ID', {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                      second: '2-digit',
+                                    })}
+                                  </span>{' '}
+                                  — {v.reason}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 space-y-1">
+                        <StatusBadge
+                          tone={
+                            s.status === 'Mengerjakan'
+                              ? 'blue'
+                              : s.status === 'Selesai'
+                                ? 'green'
+                                : 'red'
+                          }
+                          label={s.status}
+                        />
+                        <div className="text-xs text-slate-500">
+                          {s.connectionState === 'online' ? 'Online' : 'Lokal/Terputus'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right">
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          {s.status === 'Mengerjakan' && (
+                            <>
+                              <button
+                                type="button"
+                                aria-label={`Tegur ${s.namaSiswa}`}
+                                data-testid={`warn-student-btn-${s.id}`}
+                                onClick={() => openSingleWarningModal(s)}
+                                className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+                              >
+                                <Megaphone className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Tegur</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleAddTime(s, 10)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                              >
+                                <Clock className="h-3.5 w-3.5" /> +10 Menit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleForceFinish(s)}
+                                className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 whitespace-nowrap"
+                              >
+                                <StopCircle className="h-3.5 w-3.5" /> Paksa Selesai
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
-                            onClick={() => void handleAddTime(s, 10)}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            onClick={() => void handleResetLogin(s)}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
                           >
-                            <Clock className="h-3.5 w-3.5" /> +10 Menit
+                            <RotateCcw className="h-3.5 w-3.5" /> Reset Login
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleForceFinish(s)}
-                            className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700"
-                          >
-                            <StopCircle className="h-3.5 w-3.5" /> Paksa Selesai
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => void handleResetLogin(s)}
-                        className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" /> Reset Login
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -488,6 +636,154 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
           </tbody>
         </table>
       </section>
+
+      {warningModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="proctor-warning-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px] no-print"
+        >
+          <form
+            onSubmit={(e) => void handleSendWarning(e)}
+            className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden"
+          >
+            <div className="bg-amber-600 px-5 py-4 text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                {warningModal.mode === 'all' ? (
+                  <Users className="h-5 w-5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Megaphone className="h-5 w-5 shrink-0" aria-hidden="true" />
+                )}
+                <div>
+                  <h3 id="proctor-warning-modal-title" className="text-base font-bold">
+                    {warningModal.mode === 'all'
+                      ? 'Kirim Teguran Serentak (Semua Peserta Aktif)'
+                      : 'Kirim Teguran Langsung ke Peserta'}
+                  </h3>
+                  <p className="text-xs text-amber-100">
+                    Muncul otomatis di layar ujian siswa secara real-time
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Tutup dialog teguran"
+                onClick={() => setWarningModal(null)}
+                className="rounded-lg p-1.5 text-amber-100 hover:bg-amber-700 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 space-y-1.5">
+                {warningModal.mode === 'single' ? (
+                  <>
+                    <div className="font-semibold text-slate-900">
+                      Target: {warningModal.session.namaSiswa}
+                    </div>
+                    <div className="text-slate-600">
+                      {warningModal.session.noPeserta} · {warningModal.session.kelasNama} ·{' '}
+                      {warningModal.session.mapelNama}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="font-semibold text-slate-900">
+                      Target: {activeVisibleSessions.length} Peserta Sedang Mengerjakan Ujian
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeVisibleSessions.slice(0, 6).map((s) => (
+                        <span
+                          key={s.id}
+                          className="inline-flex items-center rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                        >
+                          {s.namaSiswa} ({s.kelasNama})
+                        </span>
+                      ))}
+                      {activeVisibleSessions.length > 6 && (
+                        <span className="inline-flex items-center rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                          +{activeVisibleSessions.length - 6} siswa lainnya
+                        </span>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="block text-xs font-semibold text-slate-700">
+                  Pilih Pesan Cepat (Opsional):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {PROCTOR_WARNING_PRESETS.map((preset, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => {
+                        setWarningMessage(preset);
+                        setWarningError(null);
+                      }}
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-left text-[11px] font-medium text-slate-700 hover:border-amber-300 hover:bg-amber-50"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="proctor-warning-textarea"
+                  className="block text-xs font-semibold text-slate-800"
+                >
+                  Pesan Teguran Pengawas <span className="text-rose-600">*</span>
+                </label>
+                <textarea
+                  id="proctor-warning-textarea"
+                  rows={3}
+                  value={warningMessage}
+                  onChange={(e) => {
+                    setWarningMessage(e.target.value);
+                    if (warningError) setWarningError(null);
+                  }}
+                  placeholder="Contoh: Harap tetap fokus pada layar ujian dan posisikan wajah Anda menghadap kamera."
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-amber-600 focus:outline-none focus:ring-2 focus:ring-amber-600/20"
+                />
+              </div>
+
+              {warningError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
+                >
+                  {warningError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setWarningModal(null)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 min-h-[38px]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  data-testid="submit-proctor-warning-btn"
+                  disabled={sendingWarning}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50 min-h-[38px]"
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{sendingWarning ? 'Mengirim...' : 'Kirim Teguran Sekarang'}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

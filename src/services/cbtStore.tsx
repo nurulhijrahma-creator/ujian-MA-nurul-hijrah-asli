@@ -19,7 +19,10 @@ import type {
   GlobalSyncBroadcast,
   GlobalSyncEventType,
   GoogleSheetsConfig,
+  ProctorWarning,
   QuestionBank,
+  Role,
+  StudentFeedback,
   StudentParticipant,
   Subject,
   SurveillanceMedia,
@@ -51,9 +54,11 @@ import {
   normalizeSchedule,
   normalizeSession,
   normalizeStudent,
+  normalizeStudentFeedback,
   normalizeSubject,
   normalizeUser,
 } from '../utils/firestoreNormalizers';
+import { appendProctorWarning, createProctorWarning } from '../utils/proctorWarnings';
 
 const LOCAL_STORE_KEY = 'cbt_nh_local_db_v1';
 const BROADCAST_CHANNEL_NAME = 'cbt_nh_realtime_sync';
@@ -66,6 +71,7 @@ interface LocalSnapshot {
   banks: QuestionBank[];
   schedules: ExamSchedule[];
   sessions: ExamSession[];
+  feedbacks: StudentFeedback[];
   surveillance: SurveillanceMedia[];
   webrtcSignals: WebRtcSignal[];
   sheetsConfig: GoogleSheetsConfig;
@@ -87,6 +93,7 @@ function getInitialLocalSnapshot(): LocalSnapshot {
           banks: parsed.banks ?? SEED_BANKS,
           schedules: parsed.schedules ?? SEED_SCHEDULES,
           sessions: parsed.sessions ?? [],
+          feedbacks: parsed.feedbacks ?? [],
           surveillance: parsed.surveillance ?? [],
           webrtcSignals: parsed.webrtcSignals ?? [],
           sheetsConfig: parsed.sheetsConfig ?? DEFAULT_SHEETS_CONFIG,
@@ -107,6 +114,7 @@ function getInitialLocalSnapshot(): LocalSnapshot {
     banks: SEED_BANKS,
     schedules: SEED_SCHEDULES,
     sessions: [],
+    feedbacks: [],
     surveillance: [],
     webrtcSignals: [],
     sheetsConfig: DEFAULT_SHEETS_CONFIG,
@@ -141,10 +149,12 @@ interface CbtStoreValue {
   banks: QuestionBank[];
   schedules: ExamSchedule[];
   sessions: ExamSession[];
+  feedbacks: StudentFeedback[];
   surveillance: SurveillanceMedia[];
   webrtcSignals: WebRtcSignal[];
   sheetsConfig: GoogleSheetsConfig;
   refreshFromServer: () => Promise<void>;
+  flushPendingWrites: () => Promise<boolean>;
   broadcastGlobalUpdate: (
     eventType: GlobalSyncEventType,
     summary: string,
@@ -167,9 +177,21 @@ interface CbtStoreValue {
   deleteBank: (id: string) => Promise<void>;
   upsertSchedule: (schedule: ExamSchedule) => Promise<void>;
   deleteSchedule: (id: string) => Promise<void>;
-  upsertSession: (session: ExamSession) => Promise<void>;
-  patchSession: (id: string, partial: Partial<ExamSession>) => Promise<void>;
+  upsertSession: (session: ExamSession) => Promise<boolean>;
+  patchSession: (id: string, partial: Partial<ExamSession>) => Promise<boolean>;
+  sendProctorWarning: (
+    sessionId: string,
+    payload: { message: string; senderName: string; senderRole: Role }
+  ) => Promise<ProctorWarning | null>;
+  sendBulkProctorWarnings: (
+    sessionIds: string[],
+    payload: { message: string; senderName: string; senderRole: Role }
+  ) => Promise<{ sentCount: number }>;
   deleteSession: (id: string) => Promise<void>;
+  submitStudentFeedback: (feedback: StudentFeedback) => Promise<boolean>;
+  markFeedbackRead: (feedbackId: string, role: Role) => Promise<void>;
+  replyToFeedback: (feedbackId: string, balasan: string, actor: UserAccount) => Promise<void>;
+  deleteFeedback: (feedbackId: string) => Promise<void>;
   addSurveillanceMedia: (item: SurveillanceMedia) => Promise<void>;
   cleanupOldSurveillance: (maxAgeMs?: number) => Promise<number>;
   upsertWebRtcSignal: (signal: WebRtcSignal) => Promise<void>;
@@ -190,6 +212,7 @@ const COLLECTIONS = {
   banks: 'cbt_banks',
   schedules: 'cbt_schedules',
   sessions: 'cbt_sessions',
+  feedback: 'cbt_feedback',
   surveillance: 'cbt_surveillance',
   webrtc: 'cbt_webrtc',
   settings: 'cbt_settings',
@@ -222,6 +245,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [banks, setBanks] = useState<QuestionBank[]>(initialLocal.current.banks);
   const [schedules, setSchedules] = useState<ExamSchedule[]>(initialLocal.current.schedules);
   const [sessions, setSessions] = useState<ExamSession[]>(initialLocal.current.sessions);
+  const [feedbacks, setFeedbacks] = useState<StudentFeedback[]>(initialLocal.current.feedbacks);
   const [surveillance, setSurveillance] = useState<SurveillanceMedia[]>(initialLocal.current.surveillance);
   const [webrtcSignals, setWebrtcSignals] = useState<WebRtcSignal[]>(initialLocal.current.webrtcSignals);
   const [sheetsConfig, setSheetsConfig] = useState<GoogleSheetsConfig>(initialLocal.current.sheetsConfig);
@@ -293,6 +317,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       banks,
       schedules,
       sessions,
+      feedbacks,
       surveillance,
       webrtcSignals,
       sheetsConfig,
@@ -301,7 +326,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
     stateRef.current = snap;
     saveLocalSnapshot(snap);
-  }, [users, subjects, classes, students, banks, schedules, sessions, surveillance, webrtcSignals, sheetsConfig, globalBroadcast, dbStatus.syncVersion]);
+  }, [users, subjects, classes, students, banks, schedules, sessions, feedbacks, surveillance, webrtcSignals, sheetsConfig, globalBroadcast, dbStatus.syncVersion]);
 
   const notifyBroadcast = useCallback(() => {
     try {
@@ -350,6 +375,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setBanks(local.banks);
         setSchedules(local.schedules);
         setSessions(local.sessions);
+        setFeedbacks(local.feedbacks);
         setSurveillance(local.surveillance);
         setWebrtcSignals(local.webrtcSignals);
         setSheetsConfig(local.sheetsConfig);
@@ -457,6 +483,17 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             handleSnapshotError
           ),
           onSnapshot(
+            collection(db, COLLECTIONS.feedback),
+            (snap) => {
+              const list = snap.docs
+                .map((d) => normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id))
+                .sort((a, b) => b.updatedAt - a.updatedAt);
+              setFeedbacks(list);
+              bumpVersion();
+            },
+            handleSnapshotError
+          ),
+          onSnapshot(
             collection(db, COLLECTIONS.surveillance),
             (snap) => {
               setSurveillance(snap.docs.map((d) => d.data() as SurveillanceMedia));
@@ -541,6 +578,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setBanks(local.banks);
         setSchedules(local.schedules);
         setSessions(local.sessions);
+        setFeedbacks(local.feedbacks);
         setSurveillance(local.surveillance);
         setWebrtcSignals(local.webrtcSignals);
         setSheetsConfig(local.sheetsConfig);
@@ -562,9 +600,10 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [clearListeners, notifyBroadcast, seedFirestoreIfEmpty]
   );
 
-  const flushPendingOps = useCallback(async () => {
+  const flushPendingOps = useCallback(async (): Promise<boolean> => {
     const db = firestoreRef.current;
-    if (!db || pendingOpsRef.current.length === 0) return;
+    if (!db) return pendingOpsRef.current.length === 0;
+    if (pendingOpsRef.current.length === 0) return true;
 
     const queue = [...pendingOpsRef.current];
     const remaining: typeof queue = [];
@@ -589,6 +628,14 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     pendingOpsRef.current = remaining;
     savePendingOps();
+    if (remaining.length === 0) {
+      setDbStatus((prev) => ({
+        ...prev,
+        lastCheckedAt: Date.now(),
+        syncVersion: prev.syncVersion + 1,
+      }));
+    }
+    return remaining.length === 0;
   }, [savePendingOps]);
 
   const refreshFromServer = useCallback(async () => {
@@ -602,6 +649,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setBanks(fresh.banks);
       setSchedules(fresh.schedules);
       setSessions(fresh.sessions);
+      setFeedbacks(fresh.feedbacks);
       setSurveillance(fresh.surveillance);
       setWebrtcSignals(fresh.webrtcSignals);
       setSheetsConfig(fresh.sheetsConfig);
@@ -611,7 +659,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     await flushPendingOps();
 
-    const [uSnap, sSnap, cSnap, stSnap, bSnap, schSnap, sesSnap, surSnap, rtcSnap, setSnap] =
+    const [uSnap, sSnap, cSnap, stSnap, bSnap, schSnap, sesSnap, fbSnap, surSnap, rtcSnap, setSnap] =
       await Promise.all([
         getDocsFromServer(collection(db, COLLECTIONS.users)),
         getDocsFromServer(collection(db, COLLECTIONS.subjects)),
@@ -620,6 +668,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         getDocsFromServer(collection(db, COLLECTIONS.banks)),
         getDocsFromServer(collection(db, COLLECTIONS.schedules)),
         getDocsFromServer(collection(db, COLLECTIONS.sessions)),
+        getDocsFromServer(collection(db, COLLECTIONS.feedback)),
         getDocsFromServer(collection(db, COLLECTIONS.surveillance)),
         getDocsFromServer(collection(db, COLLECTIONS.webrtc)),
         getDocsFromServer(collection(db, COLLECTIONS.settings)),
@@ -632,6 +681,11 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setBanks(bSnap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)));
     setSchedules(schSnap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)));
     setSessions(sesSnap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)));
+    setFeedbacks(
+      fbSnap.docs
+        .map((d) => normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id))
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+    );
     setSurveillance(surSnap.docs.map((d) => d.data() as SurveillanceMedia));
     setWebrtcSignals(rtcSnap.docs.map((d) => d.data() as WebRtcSignal));
     const sheetsDoc = setSnap.docs.find((d) => d.id === 'google_sheets');
@@ -678,6 +732,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setBanks(fresh.banks);
         setSchedules(fresh.schedules);
         setSessions(fresh.sessions);
+        setFeedbacks(fresh.feedbacks);
         setSurveillance(fresh.surveillance);
         setWebrtcSignals(fresh.webrtcSignals);
         setSheetsConfig(fresh.sheetsConfig);
@@ -718,11 +773,25 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     };
 
+    // Automatic background retry for any pending offline/failed writes (scores, answers, feedback)
+    const retryTimer = setInterval(() => {
+      if (pendingOpsRef.current.length === 0 || isLocalForced()) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (firestoreRef.current) {
+        void flushPendingOps();
+      } else {
+        void connectToDatabase(firebaseConfig).then((res) => {
+          if (res.ok) void flushPendingOps();
+        });
+      }
+    }, 4000);
+
     window.addEventListener('storage', onStorage);
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
+      clearInterval(retryTimer);
       clearListeners();
       broadcastRef.current?.close();
       window.removeEventListener('storage', onStorage);
@@ -757,35 +826,45 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [connectToDatabase]);
 
   const persistDoc = useCallback(
-    async (colName: string, id: string, data: unknown, merge = false) => {
+    async (colName: string, id: string, data: unknown, merge = false): Promise<boolean> => {
       notifyBroadcast();
+      const cleaned = stripUndefinedDeep(data) as Record<string, unknown>;
       const db = firestoreRef.current;
       if (db) {
         try {
           if (merge) {
-            await setDoc(
-              doc(db, colName, id),
-              stripUndefinedDeep(data) as Record<string, unknown>,
-              { merge: true }
-            );
+            await setDoc(doc(db, colName, id), cleaned, { merge: true });
           } else {
-            await setDoc(doc(db, colName, id), stripUndefinedDeep(data) as Record<string, unknown>);
+            await setDoc(doc(db, colName, id), cleaned);
           }
           setDbStatus((prev) => ({
             ...prev,
             lastCheckedAt: Date.now(),
             syncVersion: prev.syncVersion + 1,
           }));
+          return true;
         } catch {
           pendingOpsRef.current.push({
             type: merge ? 'merge' : 'set',
             colName,
             id,
-            data: stripUndefinedDeep(data),
+            data: cleaned,
           });
           savePendingOps();
+          return false;
         }
       }
+
+      if (!isLocalForced()) {
+        pendingOpsRef.current.push({
+          type: merge ? 'merge' : 'set',
+          colName,
+          id,
+          data: cleaned,
+        });
+        savePendingOps();
+      }
+      return false;
     },
     [notifyBroadcast, savePendingOps]
   );
@@ -1040,7 +1119,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const upsertSession = useCallback(
-    async (session: ExamSession) => {
+    async (session: ExamSession): Promise<boolean> => {
       const prev = stateRef.current.sessions;
       const existing = prev.find((x) => x.id === session.id);
       const next = existing
@@ -1048,7 +1127,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         : [...prev, session];
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
-      await persistDoc(COLLECTIONS.sessions, session.id, session);
+      const synced = await persistDoc(COLLECTIONS.sessions, session.id, session);
       if (!existing) {
         void broadcastGlobalUpdate(
           'session_control',
@@ -1057,25 +1136,38 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } else if (existing.status !== session.status) {
         void broadcastGlobalUpdate(
           'session_control',
-          `Sesi "${session.namaSiswa}" berubah menjadi ${session.status}`
+          `Sesi "${session.namaSiswa}" (${session.mapelNama}) berubah menjadi ${session.status} (Nilai: ${session.nilaiAkhir})`
         );
       }
+      return synced;
     },
     [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
   );
 
   const patchSession = useCallback(
-    async (id: string, partial: Partial<ExamSession>) => {
+    async (id: string, partial: Partial<ExamSession>): Promise<boolean> => {
       const prev = stateRef.current.sessions;
       const target = prev.find((x) => x.id === id);
       const next = prev.map((x) => (x.id === id ? { ...x, ...partial } : x));
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
-      await persistDoc(COLLECTIONS.sessions, id, { id, ...partial }, true);
+      const synced = await persistDoc(COLLECTIONS.sessions, id, { id, ...partial }, true);
       if (partial.status && target && partial.status !== target.status) {
+        const nilaiText =
+          typeof partial.nilaiAkhir === 'number' ? ` · Nilai: ${partial.nilaiAkhir}` : '';
         void broadcastGlobalUpdate(
           'session_control',
-          `Status ujian "${target.namaSiswa}" diperbarui menjadi ${partial.status}`
+          `Status ujian "${target.namaSiswa}" diperbarui menjadi ${partial.status}${nilaiText}`
+        );
+      } else if (
+        typeof partial.nilaiAkhir === 'number' &&
+        target &&
+        partial.nilaiAkhir !== target.nilaiAkhir &&
+        (target.status === 'Selesai' || target.status === 'Dikeluarkan')
+      ) {
+        void broadcastGlobalUpdate(
+          'session_control',
+          `Nilai "${target.namaSiswa}" (${target.mapelNama}) diperbarui: ${partial.nilaiAkhir}`
         );
       } else if (
         typeof partial.extraMinutes === 'number' &&
@@ -1087,8 +1179,121 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           `Waktu tambahan +${partial.extraMinutes} menit untuk "${target.namaSiswa}"`
         );
       }
+      return synced;
     },
     [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
+  );
+
+  const sendProctorWarning = useCallback(
+    async (
+      sessionId: string,
+      payload: { message: string; senderName: string; senderRole: Role }
+    ): Promise<ProctorWarning | null> => {
+      const warning = createProctorWarning({
+        message: payload.message,
+        senderName: payload.senderName,
+        senderRole: payload.senderRole,
+        scope: 'individual',
+      });
+      const prev = stateRef.current.sessions;
+      const target = prev.find((x) => x.id === sessionId && x.status === 'Mengerjakan');
+      if (!target) return null;
+
+      const updatedWarnings = appendProctorWarning(target.proctorWarnings, warning);
+      const next = prev.map((x) =>
+        x.id === target.id ? { ...x, proctorWarnings: updatedWarnings } : x
+      );
+      updateLocalSnapshotKey('sessions', next);
+      setSessions(next);
+      await persistDoc(
+        COLLECTIONS.sessions,
+        target.id,
+        { id: target.id, proctorWarnings: updatedWarnings },
+        true
+      );
+      void broadcastGlobalUpdate(
+        'session_control',
+        `Teguran dikirim ke "${target.namaSiswa}" (${target.kelasNama})`,
+        payload.senderName
+      );
+      return warning;
+    },
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
+  );
+
+  const sendBulkProctorWarnings = useCallback(
+    async (
+      sessionIds: string[],
+      payload: { message: string; senderName: string; senderRole: Role }
+    ): Promise<{ sentCount: number }> => {
+      const warning = createProctorWarning({
+        message: payload.message,
+        senderName: payload.senderName,
+        senderRole: payload.senderRole,
+        scope: 'broadcast',
+      });
+      const targetIdSet = new Set(sessionIds);
+      const prev = stateRef.current.sessions;
+      const updatedTargets: Array<{ id: string; proctorWarnings: ProctorWarning[] }> = [];
+
+      const next = prev.map((x) => {
+        if (!targetIdSet.has(x.id) || x.status !== 'Mengerjakan') return x;
+        const updatedWarnings = appendProctorWarning(x.proctorWarnings, warning);
+        updatedTargets.push({ id: x.id, proctorWarnings: updatedWarnings });
+        return { ...x, proctorWarnings: updatedWarnings };
+      });
+
+      if (updatedTargets.length === 0) return { sentCount: 0 };
+
+      updateLocalSnapshotKey('sessions', next);
+      setSessions(next);
+      notifyBroadcast();
+
+      const db = firestoreRef.current;
+      if (db) {
+        try {
+          const CHUNK_SIZE = 400;
+          for (let i = 0; i < updatedTargets.length; i += CHUNK_SIZE) {
+            const chunk = updatedTargets.slice(i, i + CHUNK_SIZE);
+            const batch = writeBatch(db);
+            chunk.forEach((item) => {
+              batch.set(
+                doc(db, COLLECTIONS.sessions, item.id),
+                stripUndefinedDeep({ id: item.id, proctorWarnings: item.proctorWarnings }) as Record<
+                  string,
+                  unknown
+                >,
+                { merge: true }
+              );
+            });
+            await batch.commit();
+          }
+          setDbStatus((prevStatus) => ({
+            ...prevStatus,
+            lastCheckedAt: Date.now(),
+            syncVersion: prevStatus.syncVersion + 1,
+          }));
+        } catch {
+          updatedTargets.forEach((item) => {
+            pendingOpsRef.current.push({
+              type: 'merge',
+              colName: COLLECTIONS.sessions,
+              id: item.id,
+              data: stripUndefinedDeep({ id: item.id, proctorWarnings: item.proctorWarnings }),
+            });
+          });
+          savePendingOps();
+        }
+      }
+
+      void broadcastGlobalUpdate(
+        'session_control',
+        `Teguran serentak dikirim ke ${updatedTargets.length} peserta aktif`,
+        payload.senderName
+      );
+      return { sentCount: updatedTargets.length };
+    },
+    [broadcastGlobalUpdate, notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
   );
 
   const deleteSession = useCallback(
@@ -1104,6 +1309,86 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ? `Login ujian "${target.namaSiswa}" (${target.noPeserta}) di-reset`
           : 'Sesi ujian peserta di-reset'
       );
+    },
+    [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
+  );
+
+  const submitStudentFeedback = useCallback(
+    async (feedback: StudentFeedback): Promise<boolean> => {
+      const prev = stateRef.current.feedbacks;
+      const existing = prev.find((x) => x.id === feedback.id);
+      const next = existing
+        ? prev.map((x) => (x.id === feedback.id ? feedback : x))
+        : [feedback, ...prev];
+      const sorted = [...next].sort((a, b) => b.updatedAt - a.updatedAt);
+      updateLocalSnapshotKey('feedbacks', sorted);
+      setFeedbacks(sorted);
+      const synced = await persistDoc(COLLECTIONS.feedback, feedback.id, feedback);
+      void broadcastGlobalUpdate(
+        'feedback_update',
+        `Masukan baru dari "${feedback.namaSiswa}" (${feedback.mapelNama})`,
+        feedback.namaSiswa
+      );
+      return synced;
+    },
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
+  );
+
+  const markFeedbackRead = useCallback(
+    async (feedbackId: string, role: Role) => {
+      const readPatch =
+        role === 'guru'
+          ? { dibacaOlehGuru: true, updatedAt: Date.now() }
+          : { dibacaOlehAdmin: true, updatedAt: Date.now() };
+      const next = stateRef.current.feedbacks.map((f) =>
+        f.id === feedbackId ? { ...f, ...readPatch } : f
+      );
+      updateLocalSnapshotKey('feedbacks', next);
+      setFeedbacks(next);
+      await persistDoc(COLLECTIONS.feedback, feedbackId, { id: feedbackId, ...readPatch }, true);
+      void broadcastGlobalUpdate('feedback_update', 'Status baca masukan siswa diperbarui');
+    },
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
+  );
+
+  const replyToFeedback = useCallback(
+    async (feedbackId: string, balasan: string, actor: UserAccount) => {
+      const trimmed = balasan.trim();
+      if (!trimmed) return;
+      const now = Date.now();
+      const replyPatch: Partial<StudentFeedback> = {
+        balasan: trimmed,
+        dibalasOleh: actor.nama,
+        dibalasRole: actor.role,
+        dibalasAt: now,
+        updatedAt: now,
+        ...(actor.role === 'guru' ? { dibacaOlehGuru: true } : { dibacaOlehAdmin: true }),
+      };
+      const target = stateRef.current.feedbacks.find((f) => f.id === feedbackId);
+      const next = stateRef.current.feedbacks.map((f) =>
+        f.id === feedbackId ? { ...f, ...replyPatch } : f
+      );
+      updateLocalSnapshotKey('feedbacks', next);
+      setFeedbacks(next);
+      await persistDoc(COLLECTIONS.feedback, feedbackId, { id: feedbackId, ...replyPatch }, true);
+      void broadcastGlobalUpdate(
+        'feedback_update',
+        target
+          ? `Tanggapan dikirim untuk masukan "${target.namaSiswa}"`
+          : 'Tanggapan masukan siswa diperbarui',
+        actor.nama
+      );
+    },
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
+  );
+
+  const deleteFeedback = useCallback(
+    async (feedbackId: string) => {
+      const next = stateRef.current.feedbacks.filter((f) => f.id !== feedbackId);
+      updateLocalSnapshotKey('feedbacks', next);
+      setFeedbacks(next);
+      await removeDoc(COLLECTIONS.feedback, feedbackId);
+      void broadcastGlobalUpdate('feedback_update', 'Masukan siswa dihapus');
     },
     [broadcastGlobalUpdate, removeDoc, updateLocalSnapshotKey]
   );
@@ -1245,10 +1530,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         banks,
         schedules,
         sessions,
+        feedbacks,
         surveillance,
         webrtcSignals,
         sheetsConfig,
         refreshFromServer,
+        flushPendingWrites: flushPendingOps,
         broadcastGlobalUpdate,
         testAndSaveFirebaseConfig,
         forceLocalMode,
@@ -1269,7 +1556,13 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         deleteSchedule,
         upsertSession,
         patchSession,
+        sendProctorWarning,
+        sendBulkProctorWarnings,
         deleteSession,
+        submitStudentFeedback,
+        markFeedbackRead,
+        replyToFeedback,
+        deleteFeedback,
         addSurveillanceMedia,
         cleanupOldSurveillance,
         upsertWebRtcSignal,

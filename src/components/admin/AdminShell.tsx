@@ -11,6 +11,7 @@ import {
   Library,
   LogOut,
   Menu,
+  MessageSquareText,
   Radio,
   RefreshCw,
   Settings,
@@ -21,7 +22,8 @@ import {
 import { SchoolLogo } from '../common/SchoolLogo';
 import { StatusBadge } from '../common/StatusBadge';
 import { useCbtStore } from '../../services/cbtStore';
-import { getTeacherSubjectLabel } from '../../utils/teacherScope';
+import { summarizeFeedbackStats } from '../../utils/studentFeedback';
+import { filterFeedbacksForUser, getTeacherSubjectLabel } from '../../utils/teacherScope';
 import type { UserAccount } from '../../types';
 
 export type AdminMenuId =
@@ -34,6 +36,7 @@ export type AdminMenuId =
   | 'rekap_nilai'
   | 'analisis_nilai'
   | 'live_monitoring'
+  | 'masukan_siswa'
   | 'google_sheets'
   | 'koneksi_db'
   | 'akun_admin';
@@ -59,13 +62,24 @@ export const AdminShell: React.FC<AdminShellProps> = ({
   onLogout,
   children,
 }) => {
-  const { dbStatus, globalBroadcast, subjects, refreshFromServer } = useCbtStore();
+  const { dbStatus, globalBroadcast, subjects, schedules, feedbacks, refreshFromServer } =
+    useCbtStore();
   const [mobileOpen, setMobileOpen] = React.useState(false);
 
   const teacherSubjectLabel =
     currentUser.role === 'guru' ? getTeacherSubjectLabel(currentUser, subjects) : '';
 
-  const menuItems: { id: AdminMenuId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  const unreadFeedbackCount = React.useMemo(() => {
+    const scoped = filterFeedbacksForUser(feedbacks, schedules, currentUser, subjects);
+    return summarizeFeedbackStats(scoped, currentUser.role).unreadCount;
+  }, [currentUser, feedbacks, schedules, subjects]);
+
+  const menuItems: {
+    id: AdminMenuId;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     ...(currentUser.role !== 'guru'
       ? [
@@ -83,6 +97,12 @@ export const AdminShell: React.FC<AdminShellProps> = ({
     { id: 'rekap_nilai', label: 'Rekap Nilai Terpusat', icon: ClipboardList },
     { id: 'analisis_nilai', label: 'Analisis Nilai', icon: BarChart3 },
     { id: 'live_monitoring', label: 'Live Monitoring', icon: Video },
+    {
+      id: 'masukan_siswa',
+      label: 'Masukan Siswa',
+      icon: MessageSquareText,
+      badge: unreadFeedbackCount,
+    },
     ...(currentUser.role !== 'guru'
       ? [
           { id: 'google_sheets' as AdminMenuId, label: 'Pengaturan Google Sheets', icon: FileSpreadsheet },
@@ -136,22 +156,33 @@ export const AdminShell: React.FC<AdminShellProps> = ({
           const Icon = item.icon;
           const active = item.id === activeMenu;
           return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                onSelectMenu(item.id);
-                setMobileOpen(false);
-              }}
-              className={`w-full flex items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors min-h-[42px] ${
-                active
-                  ? 'bg-[#047857] text-white shadow-sm'
-                  : 'text-emerald-100/85 hover:bg-[#065f46] hover:text-white'
-              }`}
-            >
-              <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="truncate">{item.label}</span>
-            </button>
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`sidebar-menu-${item.id}`}
+                onClick={() => {
+                  onSelectMenu(item.id);
+                  setMobileOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors min-h-[42px] ${
+                  active
+                    ? 'bg-[#047857] text-white shadow-sm'
+                    : 'text-emerald-100/85 hover:bg-[#065f46] hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {typeof item.badge === 'number' && item.badge > 0 && (
+                  <span
+                    data-testid={`sidebar-badge-${item.id}`}
+                    className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-amber-400 px-1.5 text-[11px] font-bold text-slate-950 tabular-nums shrink-0"
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </button>
           );
         })}
       </nav>

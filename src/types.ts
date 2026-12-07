@@ -126,6 +126,16 @@ export interface ViolationLog {
   snapshotUrl?: string;
 }
 
+export interface ProctorWarning {
+  id: string;
+  message: string;
+  senderName: string;
+  senderRole: Role;
+  scope: 'individual' | 'broadcast';
+  createdAt: number;
+  acknowledgedAt?: number;
+}
+
 export interface ExamSession {
   id: string;
   scheduleId: string;
@@ -147,6 +157,7 @@ export interface ExamSession {
   answers: Record<string, StudentAnswerValue>;
   tabViolations: number;
   violationLogs: ViolationLog[];
+  proctorWarnings?: ProctorWarning[];
   skorOtomatis: number;
   skorManual: Record<string, number>;
   nilaiAkhir: number;
@@ -183,6 +194,39 @@ export interface WebRtcSignal {
   updatedAt: number;
 }
 
+export type FeedbackRecipient = 'guru_dan_admin' | 'guru' | 'admin';
+
+export type FeedbackCategory =
+  | 'Soal & Materi'
+  | 'Aplikasi & Teknis'
+  | 'Waktu & Pengawasan'
+  | 'Saran Umum';
+
+export interface StudentFeedback {
+  id: string;
+  sessionId: string;
+  scheduleId: string;
+  scheduleJudul: string;
+  mapelId?: string;
+  mapelNama: string;
+  namaSiswa: string;
+  noPeserta: string;
+  kelasId: string;
+  kelasNama: string;
+  rating: 1 | 2 | 3 | 4 | 5;
+  kategori: FeedbackCategory;
+  tujuan: FeedbackRecipient;
+  pesan: string;
+  createdAt: number;
+  updatedAt: number;
+  dibacaOlehGuru?: boolean;
+  dibacaOlehAdmin?: boolean;
+  balasan?: string;
+  dibalasOleh?: string;
+  dibalasRole?: Role;
+  dibalasAt?: number;
+}
+
 export interface GoogleSheetsConfig {
   webhookUrl: string;
   autoSyncOnSubmit: boolean;
@@ -207,6 +251,7 @@ export type GlobalSyncEventType =
   | 'bank_update'
   | 'user_update'
   | 'session_control'
+  | 'feedback_update'
   | 'manual_sync';
 
 export interface GlobalSyncBroadcast {

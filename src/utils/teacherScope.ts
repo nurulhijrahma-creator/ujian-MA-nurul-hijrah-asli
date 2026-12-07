@@ -2,6 +2,7 @@ import type {
   ExamSchedule,
   ExamSession,
   QuestionBank,
+  StudentFeedback,
   Subject,
   SurveillanceMedia,
   UserAccount,
@@ -165,4 +166,22 @@ export function filterSurveillanceForUser(
     filterSchedulesForUser(schedules, user, subjects).map((s) => s.id)
   );
   return surveillance.filter((m) => allowedScheduleIds.has(m.scheduleId));
+}
+
+export function filterFeedbacksForUser(
+  feedbacks: StudentFeedback[],
+  schedules: ExamSchedule[],
+  user: UserAccount,
+  subjects: Subject[]
+): StudentFeedback[] {
+  if (user.role !== 'guru') return feedbacks;
+  const scheduleMap = new Map(schedules.map((s) => [s.id, s]));
+  return feedbacks.filter((fb) => {
+    if (fb.tujuan === 'admin') return false;
+    const sch = scheduleMap.get(fb.scheduleId);
+    if (sch) {
+      return matchesTeacherSubject(user, subjects, sch.mapelId, sch.mapelNama);
+    }
+    return matchesTeacherSubject(user, subjects, fb.mapelId, fb.mapelNama);
+  });
 }

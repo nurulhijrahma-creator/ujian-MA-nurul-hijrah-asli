@@ -9,8 +9,13 @@ import {
   Flag,
   Lock,
   Maximize2,
+  Megaphone,
+  MessageSquarePlus,
+  Pencil,
+  RefreshCw,
   Send,
   ShieldAlert,
+  Star,
   VideoOff,
   Volume2,
   Wifi,
@@ -19,6 +24,7 @@ import {
 import { useCbtStore } from '../../services/cbtStore';
 import {
   getExamAlarmTriggerCount,
+  playProctorWarningChime,
   startLoudExamAlarm,
   stopLoudExamAlarm,
   unlockExamAlarmAudio,
@@ -38,10 +44,29 @@ import {
   isMediaStreamActive,
   saveActiveExamLock,
 } from '../../utils/examSecurity';
-import { calculateSessionScore, isQuestionAnswered } from '../../utils/scoring';
+import {
+  acknowledgeProctorWarnings,
+  areProctorWarningsEqual,
+  formatSenderRoleLabel,
+  getUnreadProctorWarnings,
+  mergeProctorWarnings,
+} from '../../utils/proctorWarnings';
+import {
+  calculateSessionScore,
+  isQuestionAnswered,
+  resolveSessionScore,
+} from '../../utils/scoring';
+import {
+  FEEDBACK_CATEGORIES,
+  FEEDBACK_RECIPIENTS,
+  createStudentFeedback,
+  formatRecipientLabel,
+} from '../../utils/studentFeedback';
 import type {
   ExamSchedule,
   ExamSession,
+  FeedbackCategory,
+  FeedbackRecipient,
   OptionLetter,
   StudentAnswerValue,
 } from '../../types';
@@ -65,10 +90,13 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     banks,
     schedules,
     sessions,
+    feedbacks,
     webrtcSignals,
     dbStatus,
     upsertSession,
     patchSession,
+    flushPendingWrites,
+    submitStudentFeedback,
     addSurveillanceMedia,
     upsertWebRtcSignal,
     syncResultsToGoogleSheets,
@@ -119,6 +147,18 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const [alarmActive, setAlarmActive] = useState(false);
   const [alarmTriggerCount, setAlarmTriggerCount] = useState(0);
   const [resetByProctorMsg, setResetByProctorMsg] = useState<string | null>(null);
+  const [submissionSyncState, setSubmissionSyncState] = useState<
+    'idle' | 'saving' | 'synced' | 'queued'
+  >('idle');
+  const [feedbackRating, setFeedbackRating] = useState<1 | 2 | 3 | 4 | 5>(5);
+  const [feedbackCategory, setFeedbackCategory] = useState<FeedbackCategory>('Soal & Materi');
+  const [feedbackRecipient, setFeedbackRecipient] =
+    useState<FeedbackRecipient>('guru_dan_admin');
+  const [feedbackMessage, setFeedbackMessage] = useState('');
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
+  const [feedbackEditMode, setFeedbackEditMode] = useState(false);
+  const [feedbackSyncNotice, setFeedbackSyncNotice] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -131,6 +171,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   );
   const wasAwayRef = useRef(false);
   const cameraPromptPendingRef = useRef(false);
+  const seenUnreadWarningIdsRef = useRef<Set<string>>(new Set());
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
@@ -270,7 +311,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   }, [resetByProctorMsg, session.status]);
 
   const persistSessionUpdate = useCallback(
-    async (updated: ExamSession, partialPatch?: Partial<ExamSession>) => {
+    async (updated: ExamSession, partialPatch?: Partial<ExamSession>): Promise<boolean> => {
       setSession(updated);
       sessionRef.current = updated;
       try {
@@ -287,12 +328,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         connectionState: onlineNow ? ('online' as const) : ('offline' as const),
       };
 
-      if (partialPatch) {
-        await patchSession(updated.id, { ...partialPatch, ...syncMeta });
-      } else {
-        await upsertSession({ ...updated, ...syncMeta });
-      }
-      setSavingLabel(navigator.onLine && dbStatus.mode === 'firebase' ? 'Tersimpan' : 'Tersimpan Lokal');
+      const synced = partialPatch
+        ? await patchSession(updated.id, { ...partialPatch, ...syncMeta })
+        : await upsertSession({ ...updated, ...syncMeta });
+      setSavingLabel(synced ? 'Tersimpan' : 'Tersimpan Lokal');
+      return synced;
     },
     [dbStatus.mode, patchSession, upsertSession]
   );
@@ -304,13 +344,18 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       stopLoudExamAlarm();
       setAlarmActive(false);
       saveActiveExamLock(null);
+      setSubmissionSyncState('saving');
 
       const cur = sessionRef.current;
+      const latestBank = banks.find((b) => b.id === liveSchedule.bankId);
+      const questionsForScoring =
+        latestBank && latestBank.questions.length > 0 ? latestBank.questions : orderedQuestions;
+
       const scores = calculateSessionScore(
-        orderedQuestions,
+        questionsForScoring,
         cur.questionOrder,
         cur.answers,
-        cur.skorManual
+        cur.skorManual ?? {}
       );
 
       const nextLogs = reason
@@ -329,9 +374,14 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         cameraActive: false,
       };
 
-      await persistSessionUpdate(finalSession, {
+      const synced = await persistSessionUpdate(finalSession, {
         status: finalStatus,
         finishedAt: finalSession.finishedAt,
+        answers: finalSession.answers,
+        questionOrder: finalSession.questionOrder,
+        optionOrders: finalSession.optionOrders,
+        totalQuestions: finalSession.totalQuestions,
+        skorManual: finalSession.skorManual,
         answeredCount: finalSession.answeredCount,
         skorOtomatis: finalSession.skorOtomatis,
         nilaiAkhir: finalSession.nilaiAkhir,
@@ -339,6 +389,8 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         violationLogs: nextLogs,
         cameraActive: false,
       });
+      setSubmissionSyncState(synced ? 'synced' : 'queued');
+
       if (sheetsConfig.autoSyncOnSubmit && sheetsConfig.webhookUrl) {
         void syncResultsToGoogleSheets([finalSession]);
       }
@@ -348,6 +400,8 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       }
     },
     [
+      banks,
+      liveSchedule.bankId,
       orderedQuestions,
       persistSessionUpdate,
       sheetsConfig.autoSyncOnSubmit,
@@ -379,17 +433,90 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     }
 
     if (liveRemoteSession) {
-      if (
-        liveRemoteSession.extraMinutes !== session.extraMinutes ||
-        liveRemoteSession.nilaiAkhir !== session.nilaiAkhir
+      const mergedWarnings = mergeProctorWarnings(
+        sessionRef.current.proctorWarnings,
+        liveRemoteSession.proctorWarnings
+      );
+      const warningsChanged = !areProctorWarningsEqual(
+        sessionRef.current.proctorWarnings,
+        mergedWarnings
+      );
+      const manualJsonLocal = JSON.stringify(sessionRef.current.skorManual ?? {});
+      const manualJsonRemote = JSON.stringify(liveRemoteSession.skorManual ?? {});
+      const manualChanged = manualJsonLocal !== manualJsonRemote;
+      const isActiveWork = sessionRef.current.status === 'Mengerjakan';
+
+      if (isActiveWork) {
+        if (
+          liveRemoteSession.extraMinutes !== sessionRef.current.extraMinutes ||
+          manualChanged ||
+          warningsChanged
+        ) {
+          setSession((prev) => {
+            const nextManual = manualChanged
+              ? liveRemoteSession.skorManual ?? {}
+              : prev.skorManual;
+            const recomputed = manualChanged
+              ? calculateSessionScore(
+                  bank?.questions ?? orderedQuestions,
+                  prev.questionOrder,
+                  prev.answers,
+                  nextManual
+                )
+              : null;
+            const synced: ExamSession = {
+              ...prev,
+              extraMinutes: liveRemoteSession.extraMinutes,
+              skorManual: nextManual,
+              ...(recomputed
+                ? {
+                    skorOtomatis: recomputed.skorOtomatis,
+                    nilaiAkhir: recomputed.nilaiAkhir,
+                    perluKoreksiEsai: recomputed.perluKoreksiEsai,
+                  }
+                : {}),
+              proctorWarnings: mergedWarnings,
+            };
+            sessionRef.current = synced;
+            try {
+              localStorage.setItem(LOCAL_DRAFT_PREFIX + synced.id, JSON.stringify(synced));
+            } catch {
+              // ignore
+            }
+            return synced;
+          });
+        }
+      } else if (
+        manualChanged ||
+        (liveRemoteSession.nilaiAkhir !== sessionRef.current.nilaiAkhir &&
+          liveRemoteSession.answeredCount >= sessionRef.current.answeredCount) ||
+        warningsChanged
       ) {
         setSession((prev) => {
-          const synced = {
+          const bestAnswers =
+            Object.keys(prev.answers ?? {}).length >=
+            Object.keys(liveRemoteSession.answers ?? {}).length
+              ? prev.answers
+              : liveRemoteSession.answers;
+          const nextManual = liveRemoteSession.skorManual ?? prev.skorManual;
+          const resolved = resolveSessionScore(
+            {
+              ...prev,
+              ...liveRemoteSession,
+              answers: bestAnswers,
+              skorManual: nextManual,
+            },
+            bank
+          );
+          const synced: ExamSession = {
             ...prev,
-            extraMinutes: liveRemoteSession.extraMinutes,
-            skorManual: liveRemoteSession.skorManual,
-            nilaiAkhir: liveRemoteSession.nilaiAkhir,
-            perluKoreksiEsai: liveRemoteSession.perluKoreksiEsai,
+            answers: bestAnswers,
+            skorManual: nextManual,
+            answeredCount: resolved.answeredCount,
+            skorOtomatis: resolved.skorOtomatis,
+            nilaiAkhir: resolved.nilaiAkhir,
+            perluKoreksiEsai: resolved.perluKoreksiEsai,
+            proctorWarnings: mergedWarnings,
           };
           sessionRef.current = synced;
           try {
@@ -400,9 +527,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           return synced;
         });
       }
+
       if (
         (liveRemoteSession.status === 'Selesai' || liveRemoteSession.status === 'Dikeluarkan') &&
-        session.status === 'Mengerjakan'
+        sessionRef.current.status === 'Mengerjakan'
       ) {
         void finalizeExam(
           liveRemoteSession.status,
@@ -412,19 +540,103 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         );
       }
     }
-    if (liveSchedule.status === 'Dihentikan' && session.status === 'Mengerjakan') {
+    if (liveSchedule.status === 'Dihentikan' && sessionRef.current.status === 'Mengerjakan') {
       void finalizeExam('Selesai', 'Jadwal ujian dihentikan oleh pengawas');
     }
   }, [
+    bank,
     finalizeExam,
     liveRemoteSession,
     liveSchedule.status,
     onExitExam,
-    session.extraMinutes,
+    orderedQuestions,
     session.id,
-    session.nilaiAkhir,
     session.status,
   ]);
+
+  // Auto-retry final grade delivery if submission finished while queued/offline
+  const retrySyncFinishedSession = useCallback(async () => {
+    const cur = sessionRef.current;
+    if (cur.status !== 'Selesai' && cur.status !== 'Dikeluarkan') return;
+    setSubmissionSyncState('saving');
+    await flushPendingWrites();
+    const latestBank = banks.find((b) => b.id === liveSchedule.bankId);
+    const resolved = resolveSessionScore(cur, latestBank);
+    const synced = await patchSession(cur.id, {
+      status: cur.status,
+      finishedAt: cur.finishedAt ?? Date.now(),
+      answers: cur.answers,
+      questionOrder: cur.questionOrder,
+      optionOrders: cur.optionOrders,
+      totalQuestions: cur.totalQuestions,
+      skorManual: cur.skorManual,
+      answeredCount: resolved.answeredCount,
+      skorOtomatis: resolved.skorOtomatis,
+      nilaiAkhir: resolved.nilaiAkhir,
+      perluKoreksiEsai: resolved.perluKoreksiEsai,
+      violationLogs: cur.violationLogs,
+      cameraActive: false,
+      lastHeartbeat: Date.now(),
+      connectionState: 'online',
+    });
+    setSubmissionSyncState(synced ? 'synced' : 'queued');
+  }, [banks, flushPendingWrites, liveSchedule.bankId, patchSession]);
+
+  useEffect(() => {
+    if (
+      (session.status !== 'Selesai' && session.status !== 'Dikeluarkan') ||
+      submissionSyncState !== 'queued'
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void retrySyncFinishedSession();
+    }, 3500);
+    const handleOnline = () => void retrySyncFinishedSession();
+    window.addEventListener('online', handleOnline);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [retrySyncFinishedSession, session.status, submissionSyncState]);
+
+  const unreadWarnings = useMemo(
+    () => getUnreadProctorWarnings(session.proctorWarnings),
+    [session.proctorWarnings]
+  );
+
+  // Play attention chime once whenever a new unacknowledged proctor warning arrives
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg || unreadWarnings.length === 0) {
+      return;
+    }
+    const newlyArrived = unreadWarnings.filter(
+      (w) => !seenUnreadWarningIdsRef.current.has(w.id)
+    );
+    if (newlyArrived.length > 0) {
+      newlyArrived.forEach((w) => seenUnreadWarningIdsRef.current.add(w.id));
+      playProctorWarningChime();
+    }
+  }, [resetByProctorMsg, session.status, unreadWarnings]);
+
+  const handleAcknowledgeWarnings = useCallback(async () => {
+    const cur = sessionRef.current;
+    const latestMerged = mergeProctorWarnings(
+      cur.proctorWarnings,
+      liveRemoteSession?.proctorWarnings
+    );
+    const unreadIds = getUnreadProctorWarnings(latestMerged).map((w) => w.id);
+    if (unreadIds.length === 0) return;
+
+    const acknowledged = acknowledgeProctorWarnings(latestMerged, unreadIds, Date.now());
+    const updated: ExamSession = {
+      ...cur,
+      proctorWarnings: acknowledged,
+    };
+    await persistSessionUpdate(updated, {
+      proctorWarnings: acknowledged,
+    });
+  }, [liveRemoteSession?.proctorWarnings, persistSessionUpdate]);
 
   // Countdown tick + auto-submit when timer hits 0
   useEffect(() => {
@@ -1049,86 +1261,422 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   }
 
   if (session.status === 'Selesai' || session.status === 'Dikeluarkan') {
-    const passed = session.nilaiAkhir >= liveSchedule.kkm;
+    const resolvedScore = resolveSessionScore(session, bank);
+    const displayNilai = resolvedScore.nilaiAkhir;
+    const displayAnswered = resolvedScore.answeredCount;
+    const displayPerluEsai = resolvedScore.perluKoreksiEsai;
+    const passed = displayNilai >= liveSchedule.kkm;
     const autoSubmitted = session.status === 'Dikeluarkan';
+    const existingFeedback = feedbacks.find((f) => f.sessionId === session.id) ?? null;
+
+    const handleSubmitFeedback = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setFeedbackError(null);
+      setFeedbackSyncNotice(null);
+      try {
+        const fb = createStudentFeedback({
+          session,
+          schedule: liveSchedule,
+          rating: feedbackRating,
+          kategori: feedbackCategory,
+          tujuan: feedbackRecipient,
+          pesan: feedbackMessage,
+          existing: existingFeedback,
+        });
+        setFeedbackSubmitting(true);
+        const synced = await submitStudentFeedback(fb);
+        setFeedbackEditMode(false);
+        setFeedbackSyncNotice(
+          synced
+            ? 'Masukan & pendapat Anda berhasil dikirim dan langsung tersinkron ke portal Guru & Admin.'
+            : 'Masukan tersimpan lokal dan sedang diantrekan sinkron otomatis ke server.'
+        );
+      } catch (err) {
+        setFeedbackError(
+          err instanceof Error ? err.message : 'Gagal mengirim masukan. Silakan coba lagi.'
+        );
+      } finally {
+        setFeedbackSubmitting(false);
+      }
+    };
+
+    const startEditingFeedback = () => {
+      if (existingFeedback) {
+        setFeedbackRating(existingFeedback.rating);
+        setFeedbackCategory(existingFeedback.kategori);
+        setFeedbackRecipient(existingFeedback.tujuan);
+        setFeedbackMessage(existingFeedback.pesan);
+      }
+      setFeedbackError(null);
+      setFeedbackSyncNotice(null);
+      setFeedbackEditMode(true);
+    };
+
     return (
       <div
         data-testid="exam-completed-screen"
         data-exam-status={session.status}
-        className="min-h-screen bg-[#f3f4f6] flex items-center justify-center p-4"
+        className="min-h-screen bg-[#f3f4f6] py-8 px-4 flex items-start justify-center"
       >
-        <div className="w-full max-w-lg rounded-xl bg-white border border-slate-200 shadow-sm p-6 sm:p-8 text-center">
-          <div
-            className={`mx-auto h-14 w-14 rounded-full border flex items-center justify-center ${
-              autoSubmitted
-                ? 'bg-rose-50 border-rose-200 text-rose-600'
-                : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-            }`}
-          >
-            {autoSubmitted ? (
-              <ShieldAlert className="h-7 w-7" />
-            ) : (
-              <CheckCircle2 className="h-7 w-7" />
-            )}
-          </div>
-          <h1 className="mt-4 text-2xl font-bold text-slate-900">
-            {autoSubmitted ? 'Ujian Terkirim Otomatis' : 'Ujian Telah Selesai'}
-          </h1>
-          <p className="mt-1 text-sm text-slate-600">
-            {session.namaSiswa} · <span className="font-mono">{session.noPeserta}</span> ·{' '}
-            {session.kelasNama}
-          </p>
+        <div className="w-full max-w-2xl space-y-5">
+          <div className="rounded-xl bg-white border border-slate-200 shadow-sm p-6 sm:p-8 text-center">
+            <div
+              className={`mx-auto h-14 w-14 rounded-full border flex items-center justify-center ${
+                autoSubmitted
+                  ? 'bg-rose-50 border-rose-200 text-rose-600'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+              }`}
+            >
+              {autoSubmitted ? (
+                <ShieldAlert className="h-7 w-7" />
+              ) : (
+                <CheckCircle2 className="h-7 w-7" />
+              )}
+            </div>
+            <h1 className="mt-4 text-2xl font-bold text-slate-900">
+              {autoSubmitted ? 'Ujian Terkirim Otomatis' : 'Ujian Telah Selesai'}
+            </h1>
+            <p className="mt-1 text-sm text-slate-600">
+              {session.namaSiswa} · <span className="font-mono">{session.noPeserta}</span> ·{' '}
+              {session.kelasNama}
+            </p>
 
-          {autoSubmitted && (
-            <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
-              Sesi dikumpulkan otomatis karena pelanggaran melebihi batas toleransi (
-              {session.tabViolations}x &gt; {effectiveViolationLimit}x). Jawaban terakhir Anda
-              tetap tersimpan dan dinilai.
-            </div>
-          )}
-
-          <div className="mt-6 rounded-xl bg-slate-50 border border-slate-200 p-4 grid grid-cols-2 gap-4 text-left">
-            <div>
-              <p className="text-xs text-slate-500">Mata Pelajaran</p>
-              <p className="font-semibold text-slate-900 text-sm">{session.mapelNama}</p>
-            </div>
-            <div>
-              <p className="text-xs text-slate-500">Soal Terjawab</p>
-              <p className="font-semibold text-slate-900 text-sm tabular-nums">
-                {session.answeredCount} / {session.totalQuestions}
-              </p>
-            </div>
-            <div>
-              <p className="text-xs text-slate-500">Nilai Sementara</p>
-              <p className="text-2xl font-extrabold text-emerald-800 tabular-nums">
-                {session.nilaiAkhir}
-              </p>
-            </div>
-            <div>
-              <p className="text-xs text-slate-500">Status</p>
-              <div className="mt-1">
-                {session.perluKoreksiEsai ? (
-                  <StatusBadge tone="blue" label="Menunggu Koreksi Esai" />
+            {/* Score & Answer Delivery Sync Status */}
+            <div
+              data-testid="score-sync-status"
+              data-sync-state={submissionSyncState}
+              className={`mt-4 rounded-xl border px-4 py-2.5 text-xs font-medium flex flex-wrap items-center justify-between gap-2 text-left ${
+                submissionSyncState === 'queued'
+                  ? 'border-amber-300 bg-amber-50 text-amber-950'
+                  : submissionSyncState === 'saving'
+                    ? 'border-sky-200 bg-sky-50 text-sky-900'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-950'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {submissionSyncState === 'queued' ? (
+                  <WifiOff className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
                 ) : (
-                  <StatusBadge
-                    tone={passed ? 'green' : 'yellow'}
-                    label={passed ? 'Tuntas KKM' : 'Di Bawah KKM'}
-                  />
+                  <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
                 )}
+                <span>
+                  {submissionSyncState === 'saving'
+                    ? 'Sedang mengirim jawaban & nilai ke server...'
+                    : submissionSyncState === 'queued'
+                      ? 'Koneksi sempat tertunda — sistem otomatis mencoba mengirim ulang nilai ke portal Guru & Admin.'
+                      : 'Nilai & jawaban Anda telah tersinkron otomatis ke portal Admin & Guru.'}
+                </span>
+              </div>
+              {submissionSyncState === 'queued' && (
+                <button
+                  type="button"
+                  data-testid="retry-sync-score-btn"
+                  onClick={() => void retrySyncFinishedSession()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-800 shrink-0"
+                >
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                  <span>Kirim Ulang Nilai</span>
+                </button>
+              )}
+            </div>
+
+            {autoSubmitted && (
+              <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
+                Sesi dikumpulkan otomatis karena pelanggaran melebihi batas toleransi (
+                {session.tabViolations}x &gt; {effectiveViolationLimit}x). Jawaban terakhir Anda
+                tetap tersimpan dan dinilai.
+              </div>
+            )}
+
+            <div className="mt-5 rounded-xl bg-slate-50 border border-slate-200 p-4 grid grid-cols-2 gap-4 text-left">
+              <div>
+                <p className="text-xs text-slate-500">Mata Pelajaran</p>
+                <p className="font-semibold text-slate-900 text-sm">{session.mapelNama}</p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Soal Terjawab</p>
+                <p className="font-semibold text-slate-900 text-sm tabular-nums">
+                  {displayAnswered} / {session.totalQuestions}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">
+                  {displayPerluEsai ? 'Nilai Sementara' : 'Nilai Akhir'}
+                </p>
+                <p
+                  data-testid="completed-final-score"
+                  className="text-2xl font-extrabold text-emerald-800 tabular-nums"
+                >
+                  {displayNilai}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Status</p>
+                <div className="mt-1">
+                  {displayPerluEsai ? (
+                    <StatusBadge tone="blue" label="Menunggu Koreksi Esai" />
+                  ) : (
+                    <StatusBadge
+                      tone={passed ? 'green' : 'yellow'}
+                      label={passed ? 'Tuntas KKM' : 'Di Bawah KKM'}
+                    />
+                  )}
+                </div>
               </div>
             </div>
+
+            <p className="mt-4 text-xs text-slate-500">
+              Mode layar penuh dan kunci ujian telah dilepas. Sebelum kembali ke beranda, Anda dapat
+              menyampaikan masukan atau pendapat untuk Guru &amp; Admin di bawah ini.
+            </p>
           </div>
 
-          <p className="mt-4 text-xs text-slate-500">
-            Mode layar penuh dan kunci ujian telah dilepas. Anda sekarang dapat meninggalkan
-            halaman atau menggunakan aplikasi lain.
-          </p>
+          {/* Post-Exam Student Feedback Card */}
+          <section
+            data-testid="student-feedback-card"
+            aria-labelledby="student-feedback-heading"
+            className="rounded-xl bg-white border border-slate-200 shadow-sm p-6 sm:p-7 text-left"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+              <div className="flex items-start gap-3">
+                <div className="h-10 w-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                  <MessageSquarePlus className="h-5 w-5" aria-hidden="true" />
+                </div>
+                <div>
+                  <h2 id="student-feedback-heading" className="text-base font-bold text-slate-900">
+                    Masukan &amp; Pendapat Siswa
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Sampaikan penilaian, kendala teknis, atau saran Anda setelah menyelesaikan ujian
+                    ini. Terkirim otomatis ke portal Guru &amp; Admin.
+                  </p>
+                </div>
+              </div>
+              {existingFeedback && !feedbackEditMode && (
+                <StatusBadge tone="green" label="Terkirim & Tersinkron" />
+              )}
+            </div>
+
+            {feedbackSyncNotice && (
+              <div
+                data-testid="feedback-sync-notice"
+                className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-900"
+              >
+                {feedbackSyncNotice}
+              </div>
+            )}
+
+            {existingFeedback && !feedbackEditMode ? (
+              <div data-testid="submitted-feedback-summary" className="mt-4 space-y-3">
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1" aria-label={`Rating ${existingFeedback.rating} dari 5`}>
+                      {[1, 2, 3, 4, 5].map((star) => (
+                        <Star
+                          key={star}
+                          className={`h-4 w-4 ${
+                            star <= existingFeedback.rating
+                              ? 'fill-amber-400 text-amber-500'
+                              : 'text-slate-300'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      ))}
+                      <span className="ml-1.5 text-xs font-bold text-slate-700">
+                        {existingFeedback.rating}/5
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                      <span className="rounded-md bg-white border border-slate-200 px-2 py-0.5 text-slate-700">
+                        {existingFeedback.kategori}
+                      </span>
+                      <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-emerald-800">
+                        Tujuan: {formatRecipientLabel(existingFeedback.tujuan)}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-sm text-slate-800 leading-relaxed whitespace-pre-wrap">
+                    {existingFeedback.pesan}
+                  </p>
+                  <div className="flex items-center justify-between pt-1 text-[11px] text-slate-500">
+                    <span>
+                      Dikirim{' '}
+                      {new Date(existingFeedback.updatedAt).toLocaleTimeString('id-ID', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="edit-feedback-btn"
+                      onClick={startEditingFeedback}
+                      className="inline-flex items-center gap-1 font-semibold text-[#047857] hover:underline"
+                    >
+                      <Pencil className="h-3 w-3" aria-hidden="true" />
+                      <span>Ubah Masukan</span>
+                    </button>
+                  </div>
+                </div>
+
+                {existingFeedback.balasan && (
+                  <div
+                    data-testid="feedback-reply-box"
+                    className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-1.5"
+                  >
+                    <p className="text-xs font-bold text-emerald-900">
+                      Tanggapan dari {existingFeedback.dibalasOleh ?? 'Guru / Admin'}
+                    </p>
+                    <p className="text-sm text-slate-800 whitespace-pre-wrap">
+                      {existingFeedback.balasan}
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <form onSubmit={(e) => void handleSubmitFeedback(e)} className="mt-4 space-y-4">
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-semibold text-slate-700">
+                    Penilaian Pelaksanaan Ujian
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {([1, 2, 3, 4, 5] as const).map((star) => (
+                      <button
+                        key={star}
+                        type="button"
+                        data-testid={`feedback-star-${star}`}
+                        aria-label={`Beri rating ${star} bintang`}
+                        aria-pressed={feedbackRating === star}
+                        onClick={() => setFeedbackRating(star)}
+                        className={`rounded-lg border p-2 transition-colors ${
+                          star <= feedbackRating
+                            ? 'border-amber-300 bg-amber-50 text-amber-500'
+                            : 'border-slate-200 bg-white text-slate-300 hover:text-amber-400'
+                        }`}
+                      >
+                        <Star
+                          className={`h-5 w-5 ${star <= feedbackRating ? 'fill-amber-400' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    ))}
+                    <span className="ml-2 text-xs font-semibold text-slate-600 tabular-nums">
+                      {feedbackRating} / 5 Bintang
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="student-feedback-recipient"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Kirim Kepada
+                    </label>
+                    <select
+                      id="student-feedback-recipient"
+                      data-testid="feedback-recipient-select"
+                      value={feedbackRecipient}
+                      onChange={(e) => setFeedbackRecipient(e.target.value as FeedbackRecipient)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-[#047857] focus:outline-none"
+                    >
+                      {FEEDBACK_RECIPIENTS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="student-feedback-category"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Topik Masukan
+                    </label>
+                    <select
+                      id="student-feedback-category"
+                      data-testid="feedback-category-select"
+                      value={feedbackCategory}
+                      onChange={(e) => setFeedbackCategory(e.target.value as FeedbackCategory)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-[#047857] focus:outline-none"
+                    >
+                      {FEEDBACK_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="student-feedback-message"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Pendapat, Kesan, atau Saran Anda <span className="text-rose-600">*</span>
+                  </label>
+                  <textarea
+                    id="student-feedback-message"
+                    data-testid="feedback-message-input"
+                    rows={3}
+                    value={feedbackMessage}
+                    onChange={(e) => {
+                      setFeedbackMessage(e.target.value);
+                      if (feedbackError) setFeedbackError(null);
+                    }}
+                    placeholder="Contoh: Soal ujian jelas dan mudah dipahami, koneksi lancar tanpa kendala."
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#047857] focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                  />
+                </div>
+
+                {feedbackError && (
+                  <div
+                    role="alert"
+                    data-testid="feedback-validation-error"
+                    className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
+                  >
+                    {feedbackError}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {feedbackEditMode && (
+                    <button
+                      type="button"
+                      onClick={() => setFeedbackEditMode(false)}
+                      className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Batal
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    data-testid="submit-feedback-btn"
+                    disabled={feedbackSubmitting}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#047857] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] disabled:opacity-50 min-h-[42px]"
+                  >
+                    <Send className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {feedbackSubmitting
+                        ? 'Mengirim...'
+                        : existingFeedback
+                          ? 'Simpan Perubahan Masukan'
+                          : 'Kirim Masukan Sekarang'}
+                    </span>
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
 
           <button
             type="button"
             data-testid="exit-completed-exam-btn"
             onClick={onExitExam}
-            className="mt-5 w-full rounded-lg bg-[#047857] py-3 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[46px]"
+            className="w-full rounded-xl bg-slate-900 py-3.5 text-sm font-semibold text-white hover:bg-slate-800 min-h-[48px] shadow-sm"
           >
             Kembali ke Halaman Utama
           </button>
@@ -1196,6 +1744,16 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               <Lock className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Mode Ujian Ketat</span>
             </span>
+
+            {(session.proctorWarnings?.length ?? 0) > 0 && (
+              <span
+                data-testid="student-warning-history-badge"
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-400 text-slate-950 px-2.5 py-1.5 text-xs font-bold"
+              >
+                <Megaphone className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{session.proctorWarnings?.length}x Teguran</span>
+              </span>
+            )}
 
             {fullscreenSupported && !isFullscreen && (
               <button
@@ -1777,6 +2335,79 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               <Maximize2 className="h-4 w-4" aria-hidden="true" />
               <span>Aktifkan Layar Penuh Ujian</span>
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Real-Time Proctor Warning Alert Modal */}
+      {unreadWarnings.length > 0 && (
+        <div
+          data-testid="proctor-warning-modal"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="student-proctor-warning-title"
+          className="fixed inset-0 z-[76] flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white border-2 border-amber-500 shadow-2xl overflow-hidden">
+            <div className="bg-amber-600 px-5 py-4 text-white flex items-center gap-3">
+              <div className="h-10 w-10 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+                <Megaphone className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h2 id="student-proctor-warning-title" className="text-base sm:text-lg font-bold">
+                  Teguran Langsung Pengawas Ujian
+                </h2>
+                <p className="text-xs text-amber-100">
+                  Harap perhatikan instruksi pengawas berikut sebelum melanjutkan ujian.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-3 max-h-[55vh] overflow-y-auto">
+              {unreadWarnings.map((w) => (
+                <div
+                  key={w.id}
+                  data-testid={`unread-warning-item-${w.id}`}
+                  className="rounded-xl border border-amber-200 bg-amber-50/90 p-3.5 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-amber-950">
+                      {w.senderName}{' '}
+                      <span className="font-normal text-amber-800">
+                        ({formatSenderRoleLabel(w.senderRole)})
+                      </span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-md bg-amber-200/80 px-2 py-0.5 text-[11px] font-semibold text-amber-950">
+                        {w.scope === 'broadcast' ? 'Semua Peserta' : 'Teguran Khusus'}
+                      </span>
+                      <span className="font-mono text-[11px] text-amber-800">
+                        {new Date(w.createdAt).toLocaleTimeString('id-ID', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-sm sm:text-base font-semibold text-slate-900 leading-relaxed whitespace-pre-wrap">
+                    {w.message}
+                  </p>
+                </div>
+              ))}
+            </div>
+
+            <div className="px-5 pb-5 pt-2">
+              <button
+                type="button"
+                data-testid="acknowledge-proctor-warning-btn"
+                onClick={() => void handleAcknowledgeWarnings()}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#047857] py-3 text-sm font-bold text-white hover:bg-[#065f46] min-h-[46px] shadow-sm"
+              >
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                <span>Saya Mengerti &amp; Lanjutkan Ujian</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

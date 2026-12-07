@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { useCbtStore } from '../../services/cbtStore';
-import { analyzeExamItems } from '../../utils/scoring';
+import { analyzeExamItems, resolveSessionScore } from '../../utils/scoring';
 import {
   filterSchedulesForUser,
   filterSessionsForUser,
@@ -45,7 +45,7 @@ export const ScoreAnalysisView: React.FC<ScoreAnalysisViewProps> = ({ currentUse
     if (relatedSessions.length === 0) {
       return { avg: 0, max: 0, min: 0, passRate: 0, count: 0 };
     }
-    const scores = relatedSessions.map((s) => s.nilaiAkhir);
+    const scores = relatedSessions.map((s) => resolveSessionScore(s, bank).nilaiAkhir);
     const avg = Math.round(scores.reduce((a, b) => a + b, 0) / scores.length);
     const max = Math.max(...scores);
     const min = Math.min(...scores);
@@ -58,7 +58,7 @@ export const ScoreAnalysisView: React.FC<ScoreAnalysisViewProps> = ({ currentUse
       passRate: Math.round((passed / scores.length) * 100),
       count: scores.length,
     };
-  }, [activeSchedule?.kkm, relatedSessions]);
+  }, [activeSchedule?.kkm, bank, relatedSessions]);
 
   const itemRows = useMemo(() => {
     if (!bank) return [];

@@ -46,7 +46,7 @@ export interface AiBatchProgress {
   drafts: ParsedQuestionDraft[];
 }
 
-export const DEFAULT_AI_BATCH_SIZE = 10;
+export const DEFAULT_AI_BATCH_SIZE = 5;
 
 const OPTION_LETTERS: OptionLetter[] = ['A', 'B', 'C', 'D', 'E'];
 const VALID_TYPES = new Set<QuestionType>([
@@ -78,7 +78,10 @@ export function buildGenerationBatches(
   maxPerBatch = DEFAULT_AI_BATCH_SIZE
 ): number[] {
   const safeTotal = Math.max(1, Math.floor(Number(totalCount) || 1));
-  const safeBatchSize = Math.max(1, Math.min(12, Math.floor(Number(maxPerBatch) || DEFAULT_AI_BATCH_SIZE)));
+  const safeBatchSize = Math.max(
+    1,
+    Math.min(10, Math.floor(Number(maxPerBatch) || DEFAULT_AI_BATCH_SIZE))
+  );
   const batches: number[] = [];
   let remaining = safeTotal;
   while (remaining > 0) {
@@ -358,13 +361,40 @@ export function mergeBatchIntoDrafts(
   };
 }
 
+const DEFAULT_RETRY_DELAYS_MS = [1400, 3200, 6000];
+const DEFAULT_INTER_BATCH_DELAY_MS = 350;
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (ms <= 0) return !signal?.aborted;
+  if (signal?.aborted) return false;
+  return await new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function generateQuestionsInBatches(
   config: AiGeneratorRequestConfig,
   options: {
     existingDrafts?: ParsedQuestionDraft[];
     signal?: AbortSignal;
     onProgress?: (progress: AiBatchProgress) => void;
+    onStatus?: (message: string) => void;
     fetchImpl?: typeof fetch;
+    batchSize?: number;
+    retryDelaysMs?: number[];
+    interBatchDelayMs?: number;
   } = {}
 ): Promise<{
   drafts: ParsedQuestionDraft[];
@@ -377,7 +407,12 @@ export async function generateQuestionsInBatches(
   }
 
   const fetchFn = options.fetchImpl ?? fetch;
-  const batches = buildGenerationBatches(config.totalCount, DEFAULT_AI_BATCH_SIZE);
+  const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  const interBatchDelay = options.interBatchDelayMs ?? DEFAULT_INTER_BATCH_DELAY_MS;
+  const batches = buildGenerationBatches(
+    config.totalCount,
+    options.batchSize ?? DEFAULT_AI_BATCH_SIZE
+  );
   let workingDrafts = [...(options.existingDrafts ?? [])];
   let modelUsed = 'gemini-4-hydrogen';
   let aborted = false;
@@ -388,56 +423,109 @@ export async function generateQuestionsInBatches(
       break;
     }
 
+    if (i > 0 && interBatchDelay > 0) {
+      const ok = await sleepWithAbort(interBatchDelay, options.signal);
+      if (!ok) {
+        aborted = true;
+        break;
+      }
+    }
+
     const batchCount = batches[i];
     const avoidStems = workingDrafts
       .slice(-45)
       .map((d) => d.question.pertanyaan.slice(0, 140));
 
-    let response: Response;
-    try {
-      response = await fetchFn('/api/ai/generate-questions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: options.signal,
-        body: JSON.stringify({
-          prompt: config.prompt.trim(),
-          subjectName: config.subjectName,
-          gradeLevel: config.gradeLevel,
-          count: batchCount,
-          questionTypeMode: config.questionTypeMode,
-          difficulty: config.difficulty,
-          language: config.language,
-          includeTable: config.includeTable,
-          includeExplanation: config.includeExplanation,
-          referenceMaterial: config.referenceMaterial,
-          avoidStems,
-          batchIndex: i + 1,
-          totalBatches: batches.length,
-        }),
-      });
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError') {
-        aborted = true;
-        break;
-      }
-      throw new Error(
-        err instanceof Error
-          ? `Gagal menghubungi server AI: ${err.message}`
-          : 'Gagal menghubungi server AI.'
-      );
-    }
-
-    const payload = (await response.json().catch(() => ({}))) as {
+    let payload: {
       error?: string;
       model?: string;
       questions?: unknown[];
-    };
+    } | null = null;
+    let lastError: Error | null = null;
 
-    if (!response.ok) {
-      throw new Error(
-        payload.error ||
-          `Server AI mengembalikan status ${response.status} pada batch ${i + 1}.`
-      );
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      if (options.signal?.aborted) {
+        aborted = true;
+        break;
+      }
+
+      if (attempt > 0) {
+        const waitMs = retryDelays[attempt - 1] ?? 2000;
+        const waitSec = Math.max(1, Math.round(waitMs / 1000));
+        options.onStatus?.(
+          `Server AI sedang sibuk — mencoba ulang otomatis batch ${i + 1}/${batches.length} dalam ${waitSec} detik...`
+        );
+        const resumed = await sleepWithAbort(waitMs, options.signal);
+        if (!resumed) {
+          aborted = true;
+          break;
+        }
+      }
+
+      let response: Response;
+      try {
+        response = await fetchFn('/api/ai/generate-questions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: options.signal,
+          body: JSON.stringify({
+            prompt: config.prompt.trim(),
+            subjectName: config.subjectName,
+            gradeLevel: config.gradeLevel,
+            count: batchCount,
+            questionTypeMode: config.questionTypeMode,
+            difficulty: config.difficulty,
+            language: config.language,
+            includeTable: config.includeTable,
+            includeExplanation: config.includeExplanation,
+            referenceMaterial: config.referenceMaterial,
+            avoidStems,
+            batchIndex: i + 1,
+            totalBatches: batches.length,
+          }),
+        });
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') {
+          aborted = true;
+          break;
+        }
+        lastError = new Error(
+          err instanceof Error
+            ? `Koneksi ke server AI terganggu: ${err.message}`
+            : 'Koneksi ke server AI terganggu.'
+        );
+        continue;
+      }
+
+      const parsedBody = (await response.json().catch(() => ({}))) as {
+        error?: string;
+        model?: string;
+        questions?: unknown[];
+      };
+
+      if (response.ok) {
+        payload = parsedBody;
+        lastError = null;
+        options.onStatus?.('');
+        break;
+      }
+
+      const errMessage =
+        parsedBody.error ||
+        `Server AI mengembalikan status ${response.status} pada batch ${i + 1}.`;
+      lastError = new Error(errMessage);
+
+      if (!isRetryableHttpStatus(response.status)) {
+        break;
+      }
+    }
+
+    if (aborted) {
+      break;
+    }
+
+    if (lastError || !payload) {
+      throw lastError ?? new Error(`Gagal menyelesaikan batch ${i + 1}.`);
     }
 
     if (payload.model) {

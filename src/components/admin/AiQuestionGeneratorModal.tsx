@@ -34,6 +34,8 @@ interface AiQuestionGeneratorModalProps {
   bankTitle: string;
   subjectName: string;
   gradeLevel: QuestionBank['tingkat'];
+  initialPrompt?: string;
+  initialReference?: string;
   onClose: () => void;
   onSaveQuestions: (questions: QuestionItem[]) => Promise<void>;
   onSwitchToImporter?: () => void;
@@ -74,11 +76,13 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
   bankTitle,
   subjectName,
   gradeLevel,
+  initialPrompt = '',
+  initialReference = '',
   onClose,
   onSaveQuestions,
   onSwitchToImporter,
 }) => {
-  const [prompt, setPrompt] = useState('');
+  const [prompt, setPrompt] = useState(initialPrompt);
   const [customSubject, setCustomSubject] = useState(subjectName);
   const [customGrade, setCustomGrade] = useState<QuestionBank['tingkat']>(gradeLevel);
   const [totalCount, setTotalCount] = useState<number>(10);
@@ -88,13 +92,14 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
   const [defaultWeight, setDefaultWeight] = useState<number>(1);
   const [includeTable, setIncludeTable] = useState(false);
   const [includeExplanation, setIncludeExplanation] = useState(true);
-  const [showReference, setShowReference] = useState(false);
-  const [referenceMaterial, setReferenceMaterial] = useState('');
+  const [showReference, setShowReference] = useState(Boolean(initialReference.trim()));
+  const [referenceMaterial, setReferenceMaterial] = useState(initialReference);
 
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState<AiBatchProgress | null>(null);
   const [drafts, setDrafts] = useState<ParsedQuestionDraft[]>([]);
+  const [lastTargetTotal, setLastTargetTotal] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState('');
   const [statusNote, setStatusNote] = useState('');
   const [editingTempId, setEditingTempId] = useState<string | null>(null);
@@ -122,10 +127,15 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
     setErrorMsg('');
     setStatusNote('');
     setGenerating(true);
+    setProgress(null);
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
     const baseDrafts = appendMode ? drafts : [];
+    const targetOverallTotal = appendMode
+      ? Math.max(lastTargetTotal, baseDrafts.length + requestedCount)
+      : requestedCount;
+    setLastTargetTotal(targetOverallTotal);
     if (!appendMode) {
       setDrafts([]);
     }
@@ -152,13 +162,16 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
             setProgress(p);
             setDrafts(p.drafts);
           },
+          onStatus: (msg) => {
+            setStatusNote(msg);
+          },
         }
       );
 
       setDrafts(result.drafts);
       if (result.aborted) {
         setStatusNote(
-          `Proses dihentikan. ${result.drafts.length} soal yang sudah selesai tetap tersedia untuk disimpan.`
+          `Proses dijeda. ${result.drafts.length} soal yang sudah jadi tetap aman untuk dilanjutkan atau disimpan.`
         );
       } else {
         setStatusNote(
@@ -265,6 +278,7 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
     progress && progress.totalBatches > 0
       ? Math.min(100, Math.round((progress.batchIndex / progress.totalBatches) * 100))
       : 0;
+  const remainingNeeded = Math.max(0, lastTargetTotal - drafts.length);
   const validCount = drafts.filter((d) => d.status === 'valid').length;
   const warningCount = drafts.length - validCount;
 
@@ -590,6 +604,17 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
                   </button>
                 ) : (
                   <>
+                    {drafts.length > 0 && remainingNeeded > 0 && (
+                      <button
+                        type="button"
+                        data-testid="ai-generator-resume-btn"
+                        onClick={() => void runGeneration(true, remainingNeeded)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700"
+                      >
+                        <Plus className="h-4 w-4" aria-hidden="true" />
+                        <span>Lanjutkan Sisa (+{remainingNeeded} Soal)</span>
+                      </button>
+                    )}
                     {drafts.length > 0 && (
                       <button
                         type="button"
@@ -629,9 +654,10 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
                 <span className="inline-flex items-center gap-2">
                   <Loader2 className="h-4 w-4 animate-spin text-emerald-700" aria-hidden="true" />
                   <span>
-                    {progress
-                      ? `Memproses batch ${Math.min(progress.batchIndex + 1, progress.totalBatches)} dari ${progress.totalBatches} · ${drafts.length} soal siap`
-                      : 'Menghubungi Gemini AI untuk membuat batch pertama...'}
+                    {statusNote ||
+                      (progress
+                        ? `Memproses batch ${Math.min(progress.batchIndex + 1, progress.totalBatches)} dari ${progress.totalBatches} · ${drafts.length} soal siap`
+                        : 'Menghubungi Gemini AI untuk membuat batch pertama...')}
                   </span>
                 </span>
                 <span className="tabular-nums">{progressPercent}%</span>
@@ -650,9 +676,23 @@ export const AiQuestionGeneratorModal: React.FC<AiQuestionGeneratorModalProps> =
             <div
               role="alert"
               data-testid="ai-generator-error"
-              className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex flex-wrap items-center justify-between gap-2"
             >
-              {errorMsg}
+              <span>{errorMsg}</span>
+              <button
+                type="button"
+                onClick={() =>
+                  void runGeneration(
+                    drafts.length > 0 && remainingNeeded > 0,
+                    drafts.length > 0 && remainingNeeded > 0 ? remainingNeeded : undefined
+                  )
+                }
+                className="rounded-md bg-rose-700 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-800"
+              >
+                {drafts.length > 0 && remainingNeeded > 0
+                  ? `Lanjutkan Sisa (+${remainingNeeded})`
+                  : 'Coba Lagi'}
+              </button>
             </div>
           )}
 

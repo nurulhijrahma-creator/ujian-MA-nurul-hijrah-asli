@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,8 +9,12 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
-const MODEL_NAME = 'gemini-4-hydrogen';
-const MAX_BATCH_COUNT = 12;
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const MAX_BATCH_COUNT = 10;
+const PER_ATTEMPT_TIMEOUT_MS = 24_000;
+const MODEL_COOLDOWN_MS = 35_000;
+const MAX_CONCURRENT_AI_CALLS = 2;
 
 type RequestedQuestionMode =
   | 'PG'
@@ -37,8 +41,37 @@ interface GenerateBatchBody {
   totalBatches?: number;
 }
 
+interface AttemptSpec {
+  model: string;
+  thinkingLevel: ThinkingLevel;
+  delayBeforeMs: number;
+}
+
 let cachedAiClient: GoogleGenAI | null = null;
 let cachedKeySignature = '';
+
+// Cooldown tracker so congested models don't waste retry budget on consecutive batches
+const modelCooldownUntil = new Map<string, number>();
+
+// Lightweight FIFO concurrency queue to prevent burst 429 across simultaneous users
+let activeAiCalls = 0;
+const pendingAiQueue: Array<() => void> = [];
+
+async function runWithConcurrencyLimit<T>(task: () => Promise<T>): Promise<T> {
+  if (activeAiCalls >= MAX_CONCURRENT_AI_CALLS) {
+    await new Promise<void>((resolve) => {
+      pendingAiQueue.push(resolve);
+    });
+  }
+  activeAiCalls += 1;
+  try {
+    return await task();
+  } finally {
+    activeAiCalls = Math.max(0, activeAiCalls - 1);
+    const next = pendingAiQueue.shift();
+    if (next) next();
+  }
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -93,7 +126,8 @@ const QUESTION_RESPONSE_SCHEMA: Schema = {
           },
           kunciPG: {
             type: Type.STRING,
-            description: 'Untuk tipe PG: WAJIB tepat 1 huruf kapital (A, B, C, D, atau E). JANGAN menulis teks jawaban di sini.',
+            description:
+              'Untuk tipe PG: WAJIB tepat 1 huruf kapital (A, B, C, D, atau E). JANGAN menulis teks jawaban di sini.',
           },
           kunciKompleks: {
             type: Type.ARRAY,
@@ -207,13 +241,37 @@ function buildServerUserPrompt(body: GenerateBatchBody, batchCount: number): str
   return sections.join('\n\n');
 }
 
-function isRetryableError(err: unknown): boolean {
+function isAuthError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   const status = (err as { status?: number })?.status;
-  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+  return (
+    status === 401 ||
+    status === 403 ||
+    /PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(message)
+  );
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+  return status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit|429/i.test(message);
+}
+
+function isRetryableError(err: unknown): boolean {
+  if (isAuthError(err)) return false;
+  const message = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+  if (
+    status === 429 ||
+    status === 404 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  ) {
     return true;
   }
-  return /429|503|502|500|UNAVAILABLE|RESOURCE_EXHAUSTED|ECONNRESET|ETIMEDOUT|fetch failed/i.test(
+  return /429|503|502|500|504|UNAVAILABLE|RESOURCE_EXHAUSTED|ECONNRESET|ETIMEDOUT|TIMEOUT|JSON|kosong|fetch failed/i.test(
     message
   );
 }
@@ -222,27 +280,24 @@ function classifyGeminiError(err: unknown): { status: number; message: string } 
   const rawMessage = err instanceof Error ? err.message : String(err);
   const rawStatus = (err as { status?: number })?.status;
 
-  if (
-    rawStatus === 403 ||
-    /PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(rawMessage)
-  ) {
+  if (isAuthError(err)) {
     return {
       status: 403,
       message:
         'Akses Gemini AI ditolak atau API key server tidak valid. Periksa kunci GEMINI_API_KEY di panel Settings > Secrets.',
     };
   }
-  if (rawStatus === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMessage)) {
+  if (isRateLimitError(err)) {
     return {
       status: 429,
       message:
-        'Server AI sedang menerima banyak permintaan sekaligus (429). Silakan klik Coba Lagi beberapa detik lagi.',
+        'Antrean AI sedang padat (429). Sistem akan otomatis mencoba ulang, atau klik Coba Lagi beberapa detik lagi.',
     };
   }
   if (rawStatus === 404 || /NOT_FOUND/i.test(rawMessage)) {
     return {
       status: 502,
-      message: `Model AI (${MODEL_NAME}) tidak ditemukan pada endpoint saat ini.`,
+      message: `Model AI (${PRIMARY_MODEL} / ${FALLBACK_MODEL}) tidak merespons pada endpoint saat ini.`,
     };
   }
   if (rawStatus === 400) {
@@ -257,52 +312,135 @@ function classifyGeminiError(err: unknown): { status: number; message: string } 
   };
 }
 
-async function generateWithRetry(
+function parseQuestionsJson(rawText: string): unknown[] {
+  const cleaned = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  const tryParse = (candidate: string): unknown[] | null => {
+    try {
+      const parsed = JSON.parse(candidate) as { questions?: unknown[] } | unknown[];
+      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed?.questions)) return parsed.questions;
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(cleaned);
+  if (direct && direct.length > 0) return direct;
+
+  // Try extracting outermost JSON object or array if commentary leaked around JSON
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = tryParse(cleaned.slice(firstBrace, lastBrace + 1));
+    if (sliced && sliced.length > 0) return sliced;
+  }
+  throw new Error('Format JSON soal dari AI belum lengkap.');
+}
+
+async function callWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`TIMEOUT: Model ${label} melebihi batas waktu ${Math.round(timeoutMs / 1000)} detik.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function buildAttemptSchedule(difficulty?: string): AttemptSpec[] {
+  const now = Date.now();
+  const primaryCooling = (modelCooldownUntil.get(PRIMARY_MODEL) ?? 0) > now;
+  const fallbackCooling = (modelCooldownUntil.get(FALLBACK_MODEL) ?? 0) > now;
+  const primaryLevel =
+    difficulty === 'HOTS / Penalaran' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
+
+  if (primaryCooling && !fallbackCooling) {
+    return [
+      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 0 },
+      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 1400 },
+      { model: PRIMARY_MODEL, thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 2200 },
+      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 3200 },
+    ];
+  }
+
+  return [
+    { model: PRIMARY_MODEL, thinkingLevel: primaryLevel, delayBeforeMs: 0 },
+    { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 400 },
+    { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, delayBeforeMs: 1800 },
+    { model: PRIMARY_MODEL, thinkingLevel: ThinkingLevel.LOW, delayBeforeMs: 2800 },
+  ];
+}
+
+async function generateWithCascade(
   ai: GoogleGenAI,
   body: GenerateBatchBody,
   batchCount: number
-): Promise<unknown[]> {
+): Promise<{ questions: unknown[]; modelUsed: string }> {
   const systemInstruction = buildServerSystemInstruction(body);
   const contents = buildServerUserPrompt(body, batchCount);
-  const thinkingLevel =
-    body.difficulty === 'HOTS / Penalaran' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
+  const schedule = buildAttemptSchedule(body.difficulty);
 
   let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let i = 0; i < schedule.length; i++) {
+    const spec = schedule[i];
+    if (spec.delayBeforeMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, spec.delayBeforeMs));
+    }
+
     try {
-      const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: QUESTION_RESPONSE_SCHEMA,
-          thinkingConfig: { thinkingLevel },
-        },
-      });
+      const response = await callWithTimeout(
+        ai.models.generateContent({
+          model: spec.model,
+          contents,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: QUESTION_RESPONSE_SCHEMA,
+            thinkingConfig: { thinkingLevel: spec.thinkingLevel },
+          },
+        }),
+        PER_ATTEMPT_TIMEOUT_MS,
+        spec.model
+      );
+
       const text = (response.text ?? '').trim();
       if (!text) {
         throw new Error('AI mengembalikan respons kosong.');
       }
-      const cleaned = text.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-      const parsed = JSON.parse(cleaned) as { questions?: unknown[] } | unknown[];
-      const items = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.questions)
-          ? parsed.questions
-          : [];
+
+      const items = parseQuestionsJson(text);
       if (items.length === 0) {
         throw new Error('AI belum menghasilkan daftar soal pada respons JSON.');
       }
-      return items;
+
+      modelCooldownUntil.delete(spec.model);
+      return { questions: items, modelUsed: spec.model };
     } catch (err) {
       lastError = err;
-      if (attempt < 2 && isRetryableError(err)) {
-        const delayMs = 700 * Math.pow(2, attempt);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-        continue;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[AI Generator] Attempt ${i + 1}/${schedule.length} (${spec.model}) failed: ${errMsg}`
+      );
+
+      if (isRateLimitError(err)) {
+        modelCooldownUntil.set(spec.model, Date.now() + MODEL_COOLDOWN_MS);
       }
-      break;
+
+      if (!isRetryableError(err)) {
+        break;
+      }
     }
   }
   throw lastError;
@@ -312,12 +450,29 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
+  // Permissive CORS for /api/* across preview, shared, and installed PWA origins
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.get('/api/ai/health', (_req: Request, res: Response) => {
+    const now = Date.now();
     res.json({
       ok: true,
-      model: MODEL_NAME,
+      model: PRIMARY_MODEL,
+      fallbackModel: FALLBACK_MODEL,
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       maxPerBatch: MAX_BATCH_COUNT,
+      activeCalls: activeAiCalls,
+      primaryCoolingDown: (modelCooldownUntil.get(PRIMARY_MODEL) ?? 0) > now,
     });
   });
 
@@ -341,9 +496,11 @@ async function startServer() {
     const requestedCount = Math.max(1, Math.min(MAX_BATCH_COUNT, Math.round(Number(body.count) || 5)));
 
     try {
-      const questions = await generateWithRetry(ai, body, requestedCount);
+      const { questions, modelUsed } = await runWithConcurrencyLimit(() =>
+        generateWithCascade(ai, body, requestedCount)
+      );
       res.json({
-        model: MODEL_NAME,
+        model: modelUsed,
         count: questions.length,
         questions,
       });
@@ -353,26 +510,37 @@ async function startServer() {
     }
   });
 
-  const isProd = process.env.NODE_ENV === 'production';
-  const distDir = path.resolve(__dirname, 'dist');
+  // Never let unknown /api/* fall through to HTML SPA fallback
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+  });
 
-  if (!isProd) {
+  const distDir = path.resolve(__dirname, 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+  const useViteDev =
+    process.env.NODE_ENV === 'development' ||
+    (!fs.existsSync(distIndex) && process.env.NODE_ENV !== 'production');
+
+  if (useViteDev) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
+  } else if (fs.existsSync(distIndex)) {
     app.use(express.static(distDir));
     app.get('/{*splat}', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(distIndex);
     });
   }
 
   app.listen(PORT, HOST, () => {
-    console.log(`CBT server listening on http://${HOST}:${PORT} (model: ${MODEL_NAME})`);
+    console.log(
+      `CBT server listening on http://${HOST}:${PORT} (mode: ${useViteDev ? 'vite-dev' : 'prod-dist'}, models: ${PRIMARY_MODEL} -> ${FALLBACK_MODEL})`
+    );
   });
 }
 
 void startServer();
+

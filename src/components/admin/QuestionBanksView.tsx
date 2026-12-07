@@ -66,6 +66,10 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
   const [selectedBankId, setSelectedBankId] = useState<string>('');
   const [importerOpen, setImporterOpen] = useState(false);
   const [aiGeneratorOpen, setAiGeneratorOpen] = useState(false);
+  const [aiPrefill, setAiPrefill] = useState<{
+    prompt?: string;
+    referenceMaterial?: string;
+  } | null>(null);
 
   const isGuru = currentUser.role === 'guru';
   const teacherSubjects = useMemo(
@@ -560,7 +564,10 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
                   <button
                     type="button"
                     data-testid="open-ai-generator-btn"
-                    onClick={() => setAiGeneratorOpen(true)}
+                    onClick={() => {
+                      setAiPrefill(null);
+                      setAiGeneratorOpen(true);
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#064e3b] px-3.5 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-[#047857] shadow-sm"
                   >
                     <Wand2 className="h-4 w-4 text-emerald-300" aria-hidden="true" />
@@ -1022,10 +1029,23 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
               {/* Saved Questions List */}
               <div className="mt-4 space-y-3" data-testid="bank-questions-list">
                 {activeBank.questions.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500">
-                    Bank soal ini masih kosong. Klik <strong>+ Buat Soal</strong> untuk membuat soal
-                    bergambar/tabel atau <strong>Smart AI Upload Soal</strong> untuk mengimpor dari
-                    Word/CSV.
+                  <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500 space-y-3">
+                    <p>
+                      Bank soal ini masih kosong. Klik <strong>AI Buat Soal Otomatis</strong> untuk
+                      menghasilkan soal apa saja secara instan, <strong>Smart AI Upload Soal</strong>{' '}
+                      untuk mengimpor dokumen Word/PDF/CSV, atau <strong>+ Buat Soal</strong>.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiPrefill(null);
+                        setAiGeneratorOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#064e3b] px-4 py-2 text-xs font-semibold text-white hover:bg-[#047857]"
+                    >
+                      <Wand2 className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+                      <span>Mulai Buat Soal dengan AI</span>
+                    </button>
                   </div>
                 ) : (
                   activeBank.questions.map((q, idx) => (
@@ -1162,8 +1182,9 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
           bankTitle={activeBank.judul}
           onClose={() => setImporterOpen(false)}
           onSaveQuestions={handleSaveImportedQuestions}
-          onOpenAiGenerator={() => {
+          onOpenAiGenerator={(prefill) => {
             setImporterOpen(false);
+            setAiPrefill(prefill ?? null);
             setAiGeneratorOpen(true);
           }}
         />
@@ -1171,13 +1192,20 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
 
       {aiGeneratorOpen && activeBank && (
         <AiQuestionGeneratorModal
+          key={`${activeBank.id}_${aiPrefill?.referenceMaterial ? 'prefill' : 'blank'}`}
           bankTitle={activeBank.judul}
           subjectName={activeBank.mapelNama}
           gradeLevel={activeBank.tingkat}
-          onClose={() => setAiGeneratorOpen(false)}
+          initialPrompt={aiPrefill?.prompt}
+          initialReference={aiPrefill?.referenceMaterial}
+          onClose={() => {
+            setAiGeneratorOpen(false);
+            setAiPrefill(null);
+          }}
           onSaveQuestions={handleSaveImportedQuestions}
           onSwitchToImporter={() => {
             setAiGeneratorOpen(false);
+            setAiPrefill(null);
             setImporterOpen(true);
           }}
         />

@@ -181,16 +181,25 @@ test('mergeBatchIntoDrafts deduplicates overlapping stems across consecutive bat
   assert.equal(second.nextDrafts.length, 2);
 });
 
-test('generateQuestionsInBatches streams batches and propagates server errors honestly', async () => {
+test('generateQuestionsInBatches chunks into 5-item batches, auto-recovers from transient 429/503, and stops on 403', async () => {
   let callIndex = 0;
   const mockFetch = (async () => {
     callIndex += 1;
+    // Simulate a transient 429 on the 2nd batch attempt 1, then recover with fallback model
+    if (callIndex === 2) {
+      return new Response(JSON.stringify({ error: 'Temporary 429 spike' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    const batchNum = callIndex >= 3 ? callIndex - 1 : callIndex;
+    const batchLen = batchNum === 3 ? 2 : 5;
     return new Response(
       JSON.stringify({
-        model: 'gemini-4-hydrogen',
-        questions: Array.from({ length: callIndex === 1 ? 10 : 5 }, (_, idx) => ({
+        model: callIndex >= 3 ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen',
+        questions: Array.from({ length: batchLen }, (_, idx) => ({
           tipe: 'PG',
-          pertanyaan: `Soal batch ${callIndex} nomor ${idx + 1}`,
+          pertanyaan: `Soal batch ${batchNum} nomor ${idx + 1}`,
           opsiA: 'Benar',
           opsiB: 'Salah 1',
           opsiC: 'Salah 2',
@@ -203,12 +212,13 @@ test('generateQuestionsInBatches streams batches and propagates server errors ho
   }) as typeof fetch;
 
   const progressSnapshots: number[] = [];
+  const statuses: string[] = [];
   const result = await generateQuestionsInBatches(
     {
-      prompt: 'Buat 15 soal Matematika tentang Turunan Fungsi',
+      prompt: 'Buat 12 soal Matematika tentang Turunan Fungsi',
       subjectName: 'Matematika',
       gradeLevel: 'XI',
-      totalCount: 15,
+      totalCount: 12,
       questionTypeMode: 'PG',
       difficulty: 'Menengah',
       language: 'Bahasa Indonesia',
@@ -219,20 +229,31 @@ test('generateQuestionsInBatches streams batches and propagates server errors ho
     },
     {
       fetchImpl: mockFetch,
+      retryDelaysMs: [1, 1, 1],
+      interBatchDelayMs: 0,
       onProgress: (p) => progressSnapshots.push(p.generatedCount),
+      onStatus: (msg) => {
+        if (msg) statuses.push(msg);
+      },
     }
   );
 
-  assert.equal(callIndex, 2);
-  assert.deepEqual(progressSnapshots, [10, 15]);
-  assert.equal(result.drafts.length, 15);
+  assert.equal(callIndex, 4);
+  assert.deepEqual(progressSnapshots, [5, 10, 12]);
+  assert.equal(result.drafts.length, 12);
+  assert.equal(result.modelUsed, 'gemini-3.1-flash-lite');
   assert.equal(result.aborted, false);
+  assert.ok(statuses.some((s) => s.includes('mencoba ulang otomatis')));
 
-  const failingFetch = (async () =>
-    new Response(JSON.stringify({ error: 'Upstream quota error' }), {
+  // Persistent 429 exhausts client retries cleanly and reports real error
+  let retryCalls = 0;
+  const failing429Fetch = (async () => {
+    retryCalls += 1;
+    return new Response(JSON.stringify({ error: 'Upstream quota error' }), {
       status: 429,
       headers: { 'Content-Type': 'application/json' },
-    })) as typeof fetch;
+    });
+  }) as typeof fetch;
 
   await assert.rejects(
     () =>
@@ -250,8 +271,41 @@ test('generateQuestionsInBatches streams batches and propagates server errors ho
           referenceMaterial: '',
           defaultWeight: 1,
         },
-        { fetchImpl: failingFetch }
+        { fetchImpl: failing429Fetch, retryDelaysMs: [1, 1], interBatchDelayMs: 0 }
       ),
     /Upstream quota error/
   );
+  assert.equal(retryCalls, 3);
+
+  // Non-retryable 403 fails fast without wasting retry loops
+  let authCalls = 0;
+  const authFailFetch = (async () => {
+    authCalls += 1;
+    return new Response(JSON.stringify({ error: 'Invalid API key' }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  await assert.rejects(
+    () =>
+      generateQuestionsInBatches(
+        {
+          prompt: 'Buat 5 soal Fisika',
+          subjectName: 'Fisika',
+          gradeLevel: 'XII',
+          totalCount: 5,
+          questionTypeMode: 'PG',
+          difficulty: 'Dasar (LOTS)',
+          language: 'Bahasa Indonesia',
+          includeTable: false,
+          includeExplanation: true,
+          referenceMaterial: '',
+          defaultWeight: 1,
+        },
+        { fetchImpl: authFailFetch, retryDelaysMs: [1, 1], interBatchDelayMs: 0 }
+      ),
+    /Invalid API key/
+  );
+  assert.equal(authCalls, 1);
 });

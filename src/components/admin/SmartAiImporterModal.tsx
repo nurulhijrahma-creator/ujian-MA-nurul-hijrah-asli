@@ -39,7 +39,7 @@ interface SmartAiImporterModalProps {
   bankTitle: string;
   onClose: () => void;
   onSaveQuestions: (questions: QuestionItem[]) => Promise<void>;
-  onOpenAiGenerator?: () => void;
+  onOpenAiGenerator?: (prefill?: { prompt?: string; referenceMaterial?: string }) => void;
 }
 
 const SAMPLE_PASTE = `1. Rukun Islam yang kedua adalah...
@@ -380,10 +380,11 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                   onClose();
                   onOpenAiGenerator();
                 }}
-                className="hidden sm:inline-flex items-center gap-1 rounded-lg bg-emerald-800/80 border border-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-emerald-50 hover:bg-emerald-700"
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-800/80 border border-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-emerald-50 hover:bg-emerald-700"
               >
                 <Sparkles className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
-                <span>AI Buat Soal Otomatis</span>
+                <span className="hidden sm:inline">AI Buat Soal Otomatis</span>
+                <span className="sm:hidden">AI Soal</span>
               </button>
             )}
             <button
@@ -508,23 +509,43 @@ export const SmartAiImporterModal: React.FC<SmartAiImporterModalProps> = ({
                 placeholder="Contoh: 1. Pertanyaan... A. Opsi 1  B. Opsi 2* ... Kunci: B (atau copy-paste langsung dari Word termasuk gambarnya)"
                 className="w-full rounded-xl border border-slate-300 bg-slate-50/50 p-3.5 text-sm font-mono text-slate-900 focus:border-[#047857] focus:bg-white focus:outline-none"
               />
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <input
                   type="url"
                   value={optionalEndpoint}
                   onChange={(e) => setOptionalEndpoint(e.target.value)}
                   placeholder="Endpoint AI lokal/eksternal opsional (kosongkan untuk parser lokal instan)"
-                  className="flex-1 min-w-[240px] rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  className="flex-1 min-w-[220px] rounded-lg border border-slate-300 px-3 py-2 text-xs"
                 />
-                <button
-                  type="button"
-                  disabled={parsing || (!rawText.trim() && !pastedRichHtml)}
-                  onClick={() => void handleAnalyzeText()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#047857] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] disabled:bg-slate-300"
-                >
-                  <Sparkles className="h-4 w-4" aria-hidden="true" />
-                  <span>{parsing ? 'Menganalisis...' : 'Analisis & Pratinjau Soal'}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onOpenAiGenerator && rawText.trim().length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="importer-handoff-ai-btn"
+                      onClick={() => {
+                        onClose();
+                        onOpenAiGenerator({
+                          prompt:
+                            'Buatkan butir soal ujian yang bervariasi dan akurat berdasarkan teks materi referensi berikut.',
+                          referenceMaterial: rawText.trim(),
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-emerald-900 hover:bg-emerald-100"
+                    >
+                      <Sparkles className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+                      <span>Buat Soal AI dari Teks Ini</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={parsing || (!rawText.trim() && !pastedRichHtml)}
+                    onClick={() => void handleAnalyzeText()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#047857] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] disabled:bg-slate-300"
+                  >
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>{parsing ? 'Menganalisis...' : 'Analisis & Pratinjau Soal'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           ) : (

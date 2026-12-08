@@ -6,6 +6,7 @@ import {
   filterSessionsForUser,
   getTeacherSubjectLabel,
 } from '../../utils/teacherScope';
+import { deduplicateSessions } from '../../utils/sessionLifecycle';
 import type { UserAccount } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
@@ -22,7 +23,11 @@ export const ScoreAnalysisView: React.FC<ScoreAnalysisViewProps> = ({ currentUse
     [currentUser, schedules, subjects]
   );
   const scopedSessions = useMemo(
-    () => filterSessionsForUser(sessions, schedules, currentUser, subjects),
+    () =>
+      deduplicateSessions(
+        filterSessionsForUser(sessions, schedules, currentUser, subjects),
+        schedules
+      ),
     [currentUser, schedules, sessions, subjects]
   );
 

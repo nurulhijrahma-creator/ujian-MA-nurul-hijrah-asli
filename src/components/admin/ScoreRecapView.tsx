@@ -23,6 +23,7 @@ import {
   getTeacherSubjectLabel,
   getTeacherSubjects,
 } from '../../utils/teacherScope';
+import { deduplicateSessions } from '../../utils/sessionLifecycle';
 import type { ExamSession, UserAccount } from '../../types';
 import { RichContent } from '../common/RichContent';
 import { StatusBadge } from '../common/StatusBadge';
@@ -54,7 +55,11 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
     [currentUser, schedules, subjects]
   );
   const scopedSessions = useMemo(
-    () => filterSessionsForUser(sessions, schedules, currentUser, subjects),
+    () =>
+      deduplicateSessions(
+        filterSessionsForUser(sessions, schedules, currentUser, subjects),
+        schedules
+      ),
     [currentUser, schedules, sessions, subjects]
   );
 

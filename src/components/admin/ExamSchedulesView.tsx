@@ -154,8 +154,14 @@ export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUse
             <select
               value={activeSubject?.id ?? ''}
               onChange={(e) => {
-                setMapelId(e.target.value);
+                const nextSubjId = e.target.value;
+                setMapelId(nextSubjId);
                 setBankId('');
+                const nextBank =
+                  scopedBanks.find((b) => b.mapelId === nextSubjId) ?? scopedBanks[0];
+                if (nextBank && nextBank.questions.length > 0 && jumlahSoal > nextBank.questions.length) {
+                  setJumlahSoal(nextBank.questions.length);
+                }
               }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             >
@@ -174,7 +180,14 @@ export const ExamSchedulesView: React.FC<ExamSchedulesViewProps> = ({ currentUse
             <label className="block text-xs font-semibold text-slate-700 mb-1">Bank Soal</label>
             <select
               value={activeBank?.id ?? ''}
-              onChange={(e) => setBankId(e.target.value)}
+              onChange={(e) => {
+                const nextBankId = e.target.value;
+                setBankId(nextBankId);
+                const nextBank = banksForSelectedSubject.find((b) => b.id === nextBankId);
+                if (nextBank && nextBank.questions.length > 0 && jumlahSoal > nextBank.questions.length) {
+                  setJumlahSoal(nextBank.questions.length);
+                }
+              }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             >
               {banksForSelectedSubject.length === 0 ? (

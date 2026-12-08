@@ -32,6 +32,7 @@ import {
   filterSurveillanceForUser,
   getTeacherSubjectLabel,
 } from '../../utils/teacherScope';
+import { deduplicateSessions } from '../../utils/sessionLifecycle';
 import type { ExamSession, UserAccount } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 
@@ -61,15 +62,19 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
     [currentUser, schedules, subjects]
   );
   const scopedSessions = useMemo(
-    () => filterSessionsForUser(sessions, schedules, currentUser, subjects),
+    () =>
+      deduplicateSessions(
+        filterSessionsForUser(sessions, schedules, currentUser, subjects),
+        schedules
+      ),
     [currentUser, schedules, sessions, subjects]
   );
   const scopedSurveillance = useMemo(
     () => filterSurveillanceForUser(surveillance, schedules, currentUser, subjects),
     [currentUser, schedules, subjects, surveillance]
   );
-  const scopedSessionIds = useMemo(
-    () => new Set(scopedSessions.map((s) => s.id)),
+  const activeScopedSessionIds = useMemo(
+    () => new Set(scopedSessions.filter((s) => s.status === 'Mengerjakan').map((s) => s.id)),
     [scopedSessions]
   );
 
@@ -107,12 +112,34 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
     [selectedScheduleLabel, visibleSessions]
   );
 
-  // Connect WebRTC P2P viewer for active student offers without storing video on server
+  // Connect WebRTC P2P viewer for active student offers and prune closed/finished peers
   useEffect(() => {
+    let streamsChanged = false;
+    for (const existingSid of Object.keys(peersRef.current)) {
+      if (!activeScopedSessionIds.has(existingSid)) {
+        try {
+          peersRef.current[existingSid].close();
+        } catch {
+          // ignore
+        }
+        delete peersRef.current[existingSid];
+        streamsChanged = true;
+      }
+    }
+    if (streamsChanged) {
+      setLiveStreams((prev) => {
+        const next: Record<string, MediaStream> = {};
+        for (const [sid, stream] of Object.entries(prev)) {
+          if (activeScopedSessionIds.has(sid)) next[sid] = stream;
+        }
+        return next;
+      });
+    }
+
     const connectPeers = async () => {
       for (const sig of webrtcSignals) {
         if (
-          !scopedSessionIds.has(sig.sessionId) ||
+          !activeScopedSessionIds.has(sig.sessionId) ||
           !sig.offer ||
           peersRef.current[sig.sessionId] ||
           typeof RTCPeerConnection === 'undefined'
@@ -172,7 +199,7 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
       }
     };
     void connectPeers();
-  }, [scopedSessionIds, upsertWebRtcSignal, webrtcSignals]);
+  }, [activeScopedSessionIds, upsertWebRtcSignal, webrtcSignals]);
 
   useEffect(() => {
     const peers = peersRef.current;

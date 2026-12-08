@@ -62,6 +62,7 @@ import {
   createStudentFeedback,
   formatRecipientLabel,
 } from '../../utils/studentFeedback';
+import { shouldConfirmProctorReset } from '../../utils/sessionLifecycle';
 import type {
   ExamSchedule,
   ExamSession,
@@ -96,6 +97,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     upsertSession,
     patchSession,
     flushPendingWrites,
+    isSessionRemoteConfirmed,
+    hasPendingSessionWrite,
+    refreshFromServer,
     submitStudentFeedback,
     addSurveillanceMedia,
     upsertWebRtcSignal,
@@ -144,6 +148,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const [wasFullscreenEntered, setWasFullscreenEntered] = useState(() =>
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
   );
+  const [fullscreenBlockedByBrowser, setFullscreenBlockedByBrowser] = useState(false);
+  const [fullscreenErrorMsg, setFullscreenErrorMsg] = useState<string | null>(null);
+  const [refreshingBank, setRefreshingBank] = useState(false);
   const [alarmActive, setAlarmActive] = useState(false);
   const [alarmTriggerCount, setAlarmTriggerCount] = useState(0);
   const [resetByProctorMsg, setResetByProctorMsg] = useState<string | null>(null);
@@ -416,20 +423,36 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       remoteSeenRef.current = true;
     }
 
-    if (remoteSeenRef.current && !liveRemoteSession && session.status === 'Mengerjakan') {
-      saveActiveExamLock(null);
-      try {
-        localStorage.removeItem(LOCAL_DRAFT_PREFIX + session.id);
-      } catch {
-        // ignore
-      }
-      setResetByProctorMsg(
-        'Sesi ujian Anda telah di-reset oleh pengawas. Anda akan diarahkan keluar ke halaman login ujian.'
-      );
-      const timer = setTimeout(() => {
-        onExitExam();
-      }, 1800);
-      return () => clearTimeout(timer);
+    const remoteConfirmed =
+      dbStatus.mode !== 'firebase'
+        ? remoteSeenRef.current
+        : isSessionRemoteConfirmed(session.id);
+
+    if (
+      shouldConfirmProctorReset({
+        sessionStatus: session.status,
+        remoteConfirmed,
+        hasLiveRemoteSession: Boolean(liveRemoteSession),
+        hasPendingSessionWrite: hasPendingSessionWrite(session.id),
+        finishedOnce: finishedOnceRef.current,
+      })
+    ) {
+      const confirmTimer = setTimeout(() => {
+        if (finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') return;
+        saveActiveExamLock(null);
+        try {
+          localStorage.removeItem(LOCAL_DRAFT_PREFIX + session.id);
+        } catch {
+          // ignore
+        }
+        setResetByProctorMsg(
+          'Sesi ujian Anda telah di-reset oleh pengawas. Anda akan diarahkan keluar ke halaman login ujian.'
+        );
+        setTimeout(() => {
+          onExitExam();
+        }, 1800);
+      }, 1500);
+      return () => clearTimeout(confirmTimer);
     }
 
     if (liveRemoteSession) {
@@ -545,7 +568,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     }
   }, [
     bank,
+    dbStatus.mode,
     finalizeExam,
+    hasPendingSessionWrite,
+    isSessionRemoteConfirmed,
     liveRemoteSession,
     liveSchedule.status,
     onExitExam,
@@ -655,6 +681,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   useEffect(() => {
     if (session.status !== 'Mengerjakan' || resetByProctorMsg) return;
     const hb = setInterval(() => {
+      if (finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') return;
       const onlineNow = navigator.onLine && dbStatus.mode === 'firebase';
       void patchSession(sessionRef.current.id, {
         lastHeartbeat: Date.now(),
@@ -722,6 +749,20 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     const effectiveCamMode =
       liveSchedule.modeKamera === 'off' ? 'snapshot' : liveSchedule.modeKamera;
 
+    const acquireWithTimeout = async (constraints: MediaStreamConstraints): Promise<MediaStream> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          navigator.mediaDevices.getUserMedia(constraints),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('CameraTimeout')), 10_000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
     const startCamera = async () => {
       setCameraInitializing(true);
       setCameraError(null);
@@ -731,9 +772,13 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         setCameraError('Peramban tidak mendukung akses kamera.');
         return;
       }
-      try {
-        cameraPromptPendingRef.current = true;
-        const stream = await navigator.mediaDevices.getUserMedia({
+
+      // Brief settle pause so hardware released on StudentLoginPage opens cleanly
+      await new Promise((r) => setTimeout(r, 150));
+      if (!active) return;
+
+      const constraintLevels: MediaStreamConstraints[] = [
+        {
           video: {
             facingMode: 'user',
             width: { ideal: 480, max: 640 },
@@ -741,7 +786,39 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             frameRate: { ideal: 12, max: 15 },
           },
           audio: false,
-        });
+        },
+        { video: { facingMode: 'user' }, audio: false },
+        { video: true, audio: false },
+      ];
+
+      try {
+        cameraPromptPendingRef.current = true;
+        let stream: MediaStream | null = null;
+        let lastErr: unknown = null;
+
+        for (let attempt = 0; attempt < 2 && !stream; attempt++) {
+          if (attempt > 0) {
+            await new Promise((r) => setTimeout(r, 450));
+            if (!active) break;
+          }
+          for (const constraints of constraintLevels) {
+            try {
+              stream = await acquireWithTimeout(constraints);
+              break;
+            } catch (err) {
+              lastErr = err;
+              const name = err instanceof Error ? err.name : '';
+              if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+                throw err;
+              }
+            }
+          }
+        }
+
+        if (!stream) {
+          throw lastErr ?? new Error('CameraUnavailable');
+        }
+
         cameraPromptPendingRef.current = false;
         if (!active) {
           stream.getTracks().forEach((t) => t.stop());
@@ -761,7 +838,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         }
         stream.getVideoTracks().forEach((track) => {
           track.onended = () => {
-            if (!active || sessionRef.current.status !== 'Mengerjakan') return;
+            if (!active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+              return;
+            }
             setCameraReady(false);
             setCameraError(
               'Koneksi kamera terputus saat ujian berlangsung. Nyalakan kembali kamera untuk membuka soal.'
@@ -776,37 +855,43 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
 
         // Initial small snapshot after 2.5s so live monitoring shows preview immediately
         setTimeout(() => {
-          if (active) {
-            void takeAndUploadSnapshot('Foto Awal Ujian').then((url) => {
-              if (url) {
-                const updated: ExamSession = {
-                  ...sessionRef.current,
-                  lastSnapshotUrl: url,
-                  cameraActive: true,
-                };
-                void persistSessionUpdate(updated, {
-                  lastSnapshotUrl: url,
-                  cameraActive: true,
-                });
-              }
-            });
+          if (!active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+            return;
           }
+          void takeAndUploadSnapshot('Foto Awal Ujian').then((url) => {
+            if (!url || !active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+              return;
+            }
+            const updated: ExamSession = {
+              ...sessionRef.current,
+              lastSnapshotUrl: url,
+              cameraActive: true,
+            };
+            void persistSessionUpdate(updated, {
+              lastSnapshotUrl: url,
+              cameraActive: true,
+            });
+          });
         }, 2500);
 
         // Periodic compressed snapshot every 3 minutes (180,000 ms)
         snapshotTimer = setInterval(() => {
+          if (!active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+            return;
+          }
           void takeAndUploadSnapshot('Snapshot Berkala (3 Menit)').then((url) => {
-            if (url) {
-              const updated: ExamSession = {
-                ...sessionRef.current,
-                lastSnapshotUrl: url,
-                cameraActive: true,
-              };
-              void persistSessionUpdate(updated, {
-                lastSnapshotUrl: url,
-                cameraActive: true,
-              });
+            if (!url || !active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+              return;
             }
+            const updated: ExamSession = {
+              ...sessionRef.current,
+              lastSnapshotUrl: url,
+              cameraActive: true,
+            };
+            void persistSessionUpdate(updated, {
+              lastSnapshotUrl: url,
+              cameraActive: true,
+            });
           });
         }, 180_000);
 
@@ -860,8 +945,14 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         // Strict low-bitrate 360p recorder if modeKamera === 'record_360p'
         if (effectiveCamMode === 'record_360p') {
           const triggerShortClip = () => {
+            if (!active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+              return;
+            }
             if (!streamRef.current) return;
             const rec = createLowBandwidthRecorder(streamRef.current, (blob) => {
+              if (!active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+                return;
+              }
               void uploadSurveillanceBlob(
                 blob,
                 '',
@@ -869,7 +960,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 sessionRef.current.id,
                 'webm'
               ).then((uploaded) => {
-                if (!uploaded.url) return;
+                if (!uploaded.url || !active || finishedOnceRef.current) return;
                 void addSurveillanceMedia({
                   id: `vid_${Date.now().toString(36)}`,
                   sessionId: sessionRef.current.id,
@@ -981,7 +1072,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       });
 
       void takeAndUploadSnapshot(`Pelanggaran: ${reason}`).then((snapUrl) => {
-        if (!snapUrl) return;
+        if (!snapUrl || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+          return;
+        }
         const latest = sessionRef.current;
         const enrichedLogs = latest.violationLogs.map((entry) =>
           entry.timestamp === now && entry.reason === reason
@@ -1182,12 +1275,14 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
 
   const requestFullscreen = async () => {
     unlockExamAlarmAudio();
+    setFullscreenErrorMsg(null);
     try {
       if (!document.fullscreenElement && document.fullscreenEnabled) {
         await document.documentElement.requestFullscreen();
         wasFullscreenRef.current = true;
         setWasFullscreenEntered(true);
         setIsFullscreen(true);
+        setFullscreenBlockedByBrowser(false);
         // Clear any pending fullscreen-exit alarm state upon restore
         if (!document.hidden && document.hasFocus()) {
           wasAwayRef.current = false;
@@ -1196,9 +1291,19 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         }
       }
     } catch {
-      setViolationWarning(
-        'Browser menolak mode layar penuh otomatis. Tekan tombol Aktifkan Layar Penuh untuk melanjutkan.'
-      );
+      if (!wasFullscreenRef.current) {
+        setFullscreenBlockedByBrowser(true);
+        setViolationWarning(
+          'Perangkat atau jendela ini membatasi mode layar penuh otomatis. Pengawasan fokus, kamera, dan anti-pindah tab tetap aktif.'
+        );
+      } else {
+        setFullscreenErrorMsg(
+          'Browser menolak permintaan layar penuh. Klik tombol di atas kembali untuk melanjutkan ujian.'
+        );
+        setViolationWarning(
+          'Browser menolak mode layar penuh otomatis. Tekan tombol Aktifkan Layar Penuh untuk melanjutkan.'
+        );
+      }
     }
   };
 
@@ -1690,7 +1795,8 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     isQuestionAnswered(q, session.answers[q.id])
   ).length;
   const cameraLockBlocking = !cameraInitializing && (!cameraReady || Boolean(cameraError));
-  const fullscreenLockBlocking = fullscreenSupported && !isFullscreen;
+  const fullscreenLockBlocking =
+    fullscreenSupported && !isFullscreen && !fullscreenBlockedByBrowser;
 
   return (
     <div
@@ -2157,7 +2263,23 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               </div>
             </>
           ) : (
-            <p className="text-sm text-slate-600">Tidak ada butir soal pada jadwal ini.</p>
+            <div className="py-6 text-center space-y-3">
+              <p className="text-sm text-slate-600">
+                Butir soal sedang disinkronkan atau belum ditemukan untuk jadwal ini.
+              </p>
+              <button
+                type="button"
+                disabled={refreshingBank}
+                onClick={() => {
+                  setRefreshingBank(true);
+                  void refreshFromServer().finally(() => setRefreshingBank(false));
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshingBank ? 'animate-spin' : ''}`} />
+                <span>{refreshingBank ? 'Menyegarkan Soal...' : 'Segarkan Soal'}</span>
+              </button>
+            </div>
           )}
         </section>
 
@@ -2326,6 +2448,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 ? 'Anda keluar dari mode layar penuh. Segera kembali ke mode layar penuh untuk mematikan alarm dan melanjutkan ujian.'
                 : 'Selama mengerjakan ujian, tampilan wajib berada dalam mode layar penuh hingga ujian selesai dikumpulkan.'}
             </p>
+            {fullscreenErrorMsg && (
+              <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+                {fullscreenErrorMsg}
+              </p>
+            )}
             <button
               type="button"
               data-testid="enter-fullscreen-btn"

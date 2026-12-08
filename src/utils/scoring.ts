@@ -299,7 +299,7 @@ export function analyzeExamItems(
   questions: QuestionItem[],
   sessions: ExamSession[]
 ): ItemAnalysisRow[] {
-  const finished = sessions.filter((s) => s.status === 'Selesai');
+  const finished = sessions.filter((s) => s.status === 'Selesai' || s.status === 'Dikeluarkan');
   return questions.map((q, idx) => {
     let attempts = 0;
     let correctCount = 0;

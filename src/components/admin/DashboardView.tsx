@@ -20,6 +20,7 @@ import {
   getTeacherSubjectLabel,
   getTeacherSubjects,
 } from '../../utils/teacherScope';
+import { deduplicateSessions } from '../../utils/sessionLifecycle';
 import type { UserAccount } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
 import type { AdminMenuId } from './AdminShell';
@@ -43,7 +44,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ currentUser, onNav
   const scopedSubjects = getTeacherSubjects(currentUser, subjects);
   const scopedBanks = filterBanksForUser(banks, currentUser, subjects);
   const scopedSchedules = filterSchedulesForUser(schedules, currentUser, subjects);
-  const scopedSessions = filterSessionsForUser(sessions, schedules, currentUser, subjects);
+  const scopedSessions = deduplicateSessions(
+    filterSessionsForUser(sessions, schedules, currentUser, subjects),
+    schedules
+  );
   const scopedFeedbacks = filterFeedbacksForUser(feedbacks, schedules, currentUser, subjects);
   const feedbackStats = summarizeFeedbackStats(scopedFeedbacks, currentUser.role);
 

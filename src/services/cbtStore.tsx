@@ -4,8 +4,11 @@ import {
   deleteDoc,
   doc,
   getDocsFromServer,
+  limit,
   onSnapshot,
+  query,
   setDoc,
+  updateDoc,
   writeBatch,
   type Firestore,
   type Unsubscribe,
@@ -59,6 +62,14 @@ import {
   normalizeUser,
 } from '../utils/firestoreNormalizers';
 import { appendProctorWarning, createProctorWarning } from '../utils/proctorWarnings';
+import { resolveSessionScore } from '../utils/scoring';
+import {
+  applyPendingOpsToCollection,
+  canApplySessionPatch,
+  enqueueCoalescedPendingOp,
+  normalizeParticipantNumber,
+  type PendingWriteOp,
+} from '../utils/sessionLifecycle';
 
 const LOCAL_STORE_KEY = 'cbt_nh_local_db_v1';
 const BROADCAST_CHANNEL_NAME = 'cbt_nh_realtime_sync';
@@ -155,6 +166,8 @@ interface CbtStoreValue {
   sheetsConfig: GoogleSheetsConfig;
   refreshFromServer: () => Promise<void>;
   flushPendingWrites: () => Promise<boolean>;
+  isSessionRemoteConfirmed: (id: string) => boolean;
+  hasPendingSessionWrite: (id: string) => boolean;
   broadcastGlobalUpdate: (
     eventType: GlobalSyncEventType,
     summary: string,
@@ -234,6 +247,20 @@ function stripUndefinedDeep<T>(val: T): T {
   return val;
 }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} (timeout ${ms}ms)`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const initialLocal = useRef<LocalSnapshot>(getInitialLocalSnapshot());
   const [loading, setLoading] = useState(true);
@@ -267,9 +294,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const lastSeenBroadcastRevRef = useRef<number>(
     initialLocal.current.lastBroadcast?.revision ?? 0
   );
-  const pendingOpsRef = useRef<
-    Array<{ type: 'set' | 'merge' | 'delete'; colName: string; id: string; data?: unknown }>
-  >([]);
+  const pendingOpsRef = useRef<PendingWriteOp[]>([]);
+  const remoteConfirmedSessionIdsRef = useRef<Set<string>>(new Set());
+  const lastReconnectAttemptRef = useRef<number>(0);
 
   const GLOBAL_BROADCAST_DOC_ID = 'global_broadcast';
   const PENDING_OPS_KEY = 'cbt_nh_pending_ops_v1';
@@ -279,7 +306,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const raw = localStorage.getItem(PENDING_OPS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) pendingOpsRef.current = parsed;
+        if (Array.isArray(parsed)) pendingOpsRef.current = parsed as PendingWriteOp[];
       }
     } catch {
       // ignore
@@ -293,6 +320,27 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       // ignore
     }
   }, []);
+
+  const queuePendingOp = useCallback(
+    (op: PendingWriteOp) => {
+      pendingOpsRef.current = enqueueCoalescedPendingOp(pendingOpsRef.current, op);
+      savePendingOps();
+    },
+    [savePendingOps]
+  );
+
+  const isSessionRemoteConfirmed = useCallback(
+    (id: string) => remoteConfirmedSessionIdsRef.current.has(id),
+    []
+  );
+
+  const hasPendingSessionWrite = useCallback(
+    (id: string) =>
+      pendingOpsRef.current.some(
+        (op) => op.colName === COLLECTIONS.sessions && op.id === id
+      ),
+    []
+  );
 
   const stateRef = useRef<LocalSnapshot>(initialLocal.current);
   const updateLocalSnapshotKey = useCallback(
@@ -348,7 +396,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const seedFirestoreIfEmpty = useCallback(async (db: Firestore) => {
-    const usersSnap = await getDocsFromServer(collection(db, COLLECTIONS.users));
+    const usersSnap = await getDocsFromServer(
+      query(collection(db, COLLECTIONS.users), limit(1))
+    );
     if (!usersSnap.empty) return;
 
     const batch = writeBatch(db);
@@ -392,16 +442,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       try {
         const { db } = await initFirebaseClients(cfg);
-        // Perform live server check + seed if empty (with timeout guard)
-        const checkPromise = (async () => {
-          await seedFirestoreIfEmpty(db);
-          await getDocsFromServer(collection(db, COLLECTIONS.users));
-        })();
-
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Waktu koneksi Firestore habis (timeout 6 detik).')), 6000)
+        // Perform live server check + seed if empty (with 10s timeout guard)
+        await withTimeout(
+          seedFirestoreIfEmpty(db),
+          10000,
+          'Waktu koneksi Firestore habis (timeout 10 detik)'
         );
-        await Promise.race([checkPromise, timeoutPromise]);
 
         firestoreRef.current = db;
 
@@ -428,7 +474,15 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           onSnapshot(
             collection(db, COLLECTIONS.users),
             (snap) => {
-              const list = snap.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id));
+              const rawList = snap.docs.map((d) =>
+                normalizeUser(d.data() as Record<string, unknown>, d.id)
+              );
+              const list = applyPendingOpsToCollection(
+                COLLECTIONS.users,
+                rawList,
+                pendingOpsRef.current,
+                normalizeUser
+              );
               setUsers(list.length > 0 ? list : SEED_USERS);
               bumpVersion();
             },
@@ -437,7 +491,13 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           onSnapshot(
             collection(db, COLLECTIONS.subjects),
             (snap) => {
-              setSubjects(snap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)));
+              const list = applyPendingOpsToCollection(
+                COLLECTIONS.subjects,
+                snap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)),
+                pendingOpsRef.current,
+                normalizeSubject
+              );
+              setSubjects(list);
               bumpVersion();
             },
             handleSnapshotError
@@ -445,7 +505,13 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           onSnapshot(
             collection(db, COLLECTIONS.classes),
             (snap) => {
-              setClasses(snap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)));
+              const list = applyPendingOpsToCollection(
+                COLLECTIONS.classes,
+                snap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)),
+                pendingOpsRef.current,
+                normalizeClass
+              );
+              setClasses(list);
               bumpVersion();
             },
             handleSnapshotError
@@ -453,7 +519,13 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           onSnapshot(
             collection(db, COLLECTIONS.students),
             (snap) => {
-              setStudents(snap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)));
+              const list = applyPendingOpsToCollection(
+                COLLECTIONS.students,
+                snap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)),
+                pendingOpsRef.current,
+                normalizeStudent
+              );
+              setStudents(list);
               bumpVersion();
             },
             handleSnapshotError
@@ -461,7 +533,13 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           onSnapshot(
             collection(db, COLLECTIONS.banks),
             (snap) => {
-              setBanks(snap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)));
+              const list = applyPendingOpsToCollection(
+                COLLECTIONS.banks,
+                snap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)),
+                pendingOpsRef.current,
+                normalizeBank
+              );
+              setBanks(list);
               bumpVersion();
             },
             handleSnapshotError
@@ -469,7 +547,13 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           onSnapshot(
             collection(db, COLLECTIONS.schedules),
             (snap) => {
-              setSchedules(snap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)));
+              const list = applyPendingOpsToCollection(
+                COLLECTIONS.schedules,
+                snap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)),
+                pendingOpsRef.current,
+                normalizeSchedule
+              );
+              setSchedules(list);
               bumpVersion();
             },
             handleSnapshotError
@@ -477,7 +561,16 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           onSnapshot(
             collection(db, COLLECTIONS.sessions),
             (snap) => {
-              setSessions(snap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)));
+              snap.docs.forEach((d) => {
+                remoteConfirmedSessionIdsRef.current.add(d.id);
+              });
+              const list = applyPendingOpsToCollection(
+                COLLECTIONS.sessions,
+                snap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)),
+                pendingOpsRef.current,
+                normalizeSession
+              );
+              setSessions(list);
               bumpVersion();
             },
             handleSnapshotError
@@ -485,9 +578,14 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           onSnapshot(
             collection(db, COLLECTIONS.feedback),
             (snap) => {
-              const list = snap.docs
-                .map((d) => normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id))
-                .sort((a, b) => b.updatedAt - a.updatedAt);
+              const list = applyPendingOpsToCollection(
+                COLLECTIONS.feedback,
+                snap.docs.map((d) =>
+                  normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id)
+                ),
+                pendingOpsRef.current,
+                normalizeStudentFeedback
+              ).sort((a, b) => b.updatedAt - a.updatedAt);
               setFeedbacks(list);
               bumpVersion();
             },
@@ -570,18 +668,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch (err) {
         firestoreRef.current = null;
         const msg = err instanceof Error ? err.message : String(err);
-        const local = getInitialLocalSnapshot();
-        setUsers(local.users);
-        setSubjects(local.subjects);
-        setClasses(local.classes);
-        setStudents(local.students);
-        setBanks(local.banks);
-        setSchedules(local.schedules);
-        setSessions(local.sessions);
-        setFeedbacks(local.feedbacks);
-        setSurveillance(local.surveillance);
-        setWebrtcSignals(local.webrtcSignals);
-        setSheetsConfig(local.sheetsConfig);
+        // Preserve in-memory state if already populated so background reconnect attempts never wipe unsynced edits
         setDbStatus((prev) => ({
           mode: 'local_fallback',
           label: 'Mode Lokal (Fallback Otomatis)',
@@ -606,20 +693,43 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (pendingOpsRef.current.length === 0) return true;
 
     const queue = [...pendingOpsRef.current];
-    const remaining: typeof queue = [];
+    const remaining: PendingWriteOp[] = [];
     for (let i = 0; i < queue.length; i++) {
       const op = queue[i];
       try {
         if (op.type === 'delete') {
-          await deleteDoc(doc(db, op.colName, op.id));
+          await withTimeout(deleteDoc(doc(db, op.colName, op.id)), 4500, 'deleteDoc');
+          if (op.colName === COLLECTIONS.sessions) {
+            remoteConfirmedSessionIdsRef.current.delete(op.id);
+          }
         } else if (op.type === 'merge') {
-          await setDoc(
-            doc(db, op.colName, op.id),
-            stripUndefinedDeep(op.data) as Record<string, unknown>,
-            { merge: true }
-          );
+          const cleaned = stripUndefinedDeep(op.data) as Record<string, unknown>;
+          try {
+            await withTimeout(updateDoc(doc(db, op.colName, op.id), cleaned), 4500, 'updateDoc');
+          } catch (mergeErr) {
+            const errCode = (mergeErr as { code?: string })?.code;
+            if (errCode === 'not-found') {
+              // Never resurrect deleted exam sessions from partial merges
+              if (op.colName !== COLLECTIONS.sessions) {
+                await withTimeout(
+                  setDoc(doc(db, op.colName, op.id), cleaned, { merge: true }),
+                  4500,
+                  'setDoc(merge)'
+                );
+              }
+            } else {
+              throw mergeErr;
+            }
+          }
         } else {
-          await setDoc(doc(db, op.colName, op.id), stripUndefinedDeep(op.data) as Record<string, unknown>);
+          await withTimeout(
+            setDoc(doc(db, op.colName, op.id), stripUndefinedDeep(op.data) as Record<string, unknown>),
+            4500,
+            'setDoc'
+          );
+          if (op.colName === COLLECTIONS.sessions) {
+            remoteConfirmedSessionIdsRef.current.add(op.id);
+          }
         }
       } catch {
         remaining.push(...queue.slice(i));
@@ -639,7 +749,13 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [savePendingOps]);
 
   const refreshFromServer = useCallback(async () => {
-    const db = firestoreRef.current;
+    let db = firestoreRef.current;
+    if (!db && !isLocalForced() && (typeof navigator === 'undefined' || navigator.onLine)) {
+      const res = await connectToDatabase(firebaseConfig);
+      if (res.ok) {
+        db = firestoreRef.current;
+      }
+    }
     if (!db) {
       const fresh = getInitialLocalSnapshot();
       setUsers(fresh.users);
@@ -659,59 +775,139 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     await flushPendingOps();
 
-    const [uSnap, sSnap, cSnap, stSnap, bSnap, schSnap, sesSnap, fbSnap, surSnap, rtcSnap, setSnap] =
-      await Promise.all([
-        getDocsFromServer(collection(db, COLLECTIONS.users)),
-        getDocsFromServer(collection(db, COLLECTIONS.subjects)),
-        getDocsFromServer(collection(db, COLLECTIONS.classes)),
-        getDocsFromServer(collection(db, COLLECTIONS.students)),
-        getDocsFromServer(collection(db, COLLECTIONS.banks)),
-        getDocsFromServer(collection(db, COLLECTIONS.schedules)),
-        getDocsFromServer(collection(db, COLLECTIONS.sessions)),
-        getDocsFromServer(collection(db, COLLECTIONS.feedback)),
-        getDocsFromServer(collection(db, COLLECTIONS.surveillance)),
-        getDocsFromServer(collection(db, COLLECTIONS.webrtc)),
-        getDocsFromServer(collection(db, COLLECTIONS.settings)),
-      ]);
+    const settled = await Promise.allSettled([
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.users)), 6000, 'users'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.subjects)), 6000, 'subjects'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.classes)), 6000, 'classes'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.students)), 6000, 'students'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.banks)), 6000, 'banks'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.schedules)), 6000, 'schedules'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.sessions)), 6000, 'sessions'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.feedback)), 6000, 'feedback'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.surveillance)), 6000, 'surveillance'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.webrtc)), 6000, 'webrtc'),
+      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.settings)), 6000, 'settings'),
+    ]);
 
-    if (!uSnap.empty) setUsers(uSnap.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id)));
-    setSubjects(sSnap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)));
-    setClasses(cSnap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)));
-    setStudents(stSnap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)));
-    setBanks(bSnap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)));
-    setSchedules(schSnap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)));
-    setSessions(sesSnap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)));
-    setFeedbacks(
-      fbSnap.docs
-        .map((d) => normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id))
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-    );
-    setSurveillance(surSnap.docs.map((d) => d.data() as SurveillanceMedia));
-    setWebrtcSignals(rtcSnap.docs.map((d) => d.data() as WebRtcSignal));
-    const sheetsDoc = setSnap.docs.find((d) => d.id === 'google_sheets');
-    if (sheetsDoc) {
-      setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
+    const [uRes, sRes, cRes, stRes, bRes, schRes, sesRes, fbRes, surRes, rtcRes, setRes] = settled;
+
+    if (uRes.status === 'fulfilled' && !uRes.value.empty) {
+      setUsers(
+        applyPendingOpsToCollection(
+          COLLECTIONS.users,
+          uRes.value.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id)),
+          pendingOpsRef.current,
+          normalizeUser
+        )
+      );
     }
-    const broadcastDoc = setSnap.docs.find((d) => d.id === GLOBAL_BROADCAST_DOC_ID);
-    if (broadcastDoc) {
-      const b = broadcastDoc.data() as Partial<GlobalSyncBroadcast>;
-      const rev = typeof b.revision === 'number' ? b.revision : Number(b.updatedAt ?? 0);
-      if (rev >= lastSeenBroadcastRevRef.current) {
-        lastSeenBroadcastRevRef.current = rev;
-        const parsed: GlobalSyncBroadcast = {
-          id: GLOBAL_BROADCAST_DOC_ID,
-          revision: rev,
-          eventType: (b.eventType as GlobalSyncEventType) ?? 'manual_sync',
-          summary: typeof b.summary === 'string' ? b.summary : 'Sinkronisasi server selesai',
-          updatedAt: typeof b.updatedAt === 'number' ? b.updatedAt : Date.now(),
-          ...(typeof b.actorName === 'string' ? { actorName: b.actorName } : {}),
-        };
-        setGlobalBroadcast(parsed);
-        setDbStatus((prev) => ({ ...prev, lastBroadcast: parsed }));
+    if (sRes.status === 'fulfilled') {
+      setSubjects(
+        applyPendingOpsToCollection(
+          COLLECTIONS.subjects,
+          sRes.value.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)),
+          pendingOpsRef.current,
+          normalizeSubject
+        )
+      );
+    }
+    if (cRes.status === 'fulfilled') {
+      setClasses(
+        applyPendingOpsToCollection(
+          COLLECTIONS.classes,
+          cRes.value.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)),
+          pendingOpsRef.current,
+          normalizeClass
+        )
+      );
+    }
+    if (stRes.status === 'fulfilled') {
+      setStudents(
+        applyPendingOpsToCollection(
+          COLLECTIONS.students,
+          stRes.value.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)),
+          pendingOpsRef.current,
+          normalizeStudent
+        )
+      );
+    }
+    if (bRes.status === 'fulfilled') {
+      setBanks(
+        applyPendingOpsToCollection(
+          COLLECTIONS.banks,
+          bRes.value.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)),
+          pendingOpsRef.current,
+          normalizeBank
+        )
+      );
+    }
+    if (schRes.status === 'fulfilled') {
+      setSchedules(
+        applyPendingOpsToCollection(
+          COLLECTIONS.schedules,
+          schRes.value.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)),
+          pendingOpsRef.current,
+          normalizeSchedule
+        )
+      );
+    }
+    if (sesRes.status === 'fulfilled') {
+      sesRes.value.docs.forEach((d) => {
+        remoteConfirmedSessionIdsRef.current.add(d.id);
+      });
+      setSessions(
+        applyPendingOpsToCollection(
+          COLLECTIONS.sessions,
+          sesRes.value.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)),
+          pendingOpsRef.current,
+          normalizeSession
+        )
+      );
+    }
+    if (fbRes.status === 'fulfilled') {
+      setFeedbacks(
+        applyPendingOpsToCollection(
+          COLLECTIONS.feedback,
+          fbRes.value.docs.map((d) =>
+            normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id)
+          ),
+          pendingOpsRef.current,
+          normalizeStudentFeedback
+        ).sort((a, b) => b.updatedAt - a.updatedAt)
+      );
+    }
+    if (surRes.status === 'fulfilled') {
+      setSurveillance(surRes.value.docs.map((d) => d.data() as SurveillanceMedia));
+    }
+    if (rtcRes.status === 'fulfilled') {
+      setWebrtcSignals(rtcRes.value.docs.map((d) => d.data() as WebRtcSignal));
+    }
+    if (setRes.status === 'fulfilled') {
+      const sheetsDoc = setRes.value.docs.find((d) => d.id === 'google_sheets');
+      if (sheetsDoc) {
+        setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
+      }
+      const broadcastDoc = setRes.value.docs.find((d) => d.id === GLOBAL_BROADCAST_DOC_ID);
+      if (broadcastDoc) {
+        const b = broadcastDoc.data() as Partial<GlobalSyncBroadcast>;
+        const rev = typeof b.revision === 'number' ? b.revision : Number(b.updatedAt ?? 0);
+        if (rev >= lastSeenBroadcastRevRef.current) {
+          lastSeenBroadcastRevRef.current = rev;
+          const parsed: GlobalSyncBroadcast = {
+            id: GLOBAL_BROADCAST_DOC_ID,
+            revision: rev,
+            eventType: (b.eventType as GlobalSyncEventType) ?? 'manual_sync',
+            summary: typeof b.summary === 'string' ? b.summary : 'Sinkronisasi server selesai',
+            updatedAt: typeof b.updatedAt === 'number' ? b.updatedAt : Date.now(),
+            ...(typeof b.actorName === 'string' ? { actorName: b.actorName } : {}),
+          };
+          setGlobalBroadcast(parsed);
+          setDbStatus((prev) => ({ ...prev, lastBroadcast: parsed }));
+        }
       }
     }
     setDbStatus((prev) => ({ ...prev, lastCheckedAt: Date.now(), syncVersion: prev.syncVersion + 1 }));
-  }, [flushPendingOps]);
+  }, [connectToDatabase, firebaseConfig, flushPendingOps]);
 
   useEffect(() => {
     void connectToDatabase(firebaseConfig).then((res) => {
@@ -773,16 +969,22 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     };
 
-    // Automatic background retry for any pending offline/failed writes (scores, answers, feedback)
+    // Automatic background retry for pending writes AND automatic recovery from local_fallback
     const retryTimer = setInterval(() => {
-      if (pendingOpsRef.current.length === 0 || isLocalForced()) return;
+      if (isLocalForced()) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       if (firestoreRef.current) {
-        void flushPendingOps();
+        if (pendingOpsRef.current.length > 0) {
+          void flushPendingOps();
+        }
       } else {
-        void connectToDatabase(firebaseConfig).then((res) => {
-          if (res.ok) void flushPendingOps();
-        });
+        const now = Date.now();
+        if (now - lastReconnectAttemptRef.current >= 12_000) {
+          lastReconnectAttemptRef.current = now;
+          void connectToDatabase(firebaseConfig).then((res) => {
+            if (res.ok) void flushPendingOps();
+          });
+        }
       }
     }, 4000);
 
@@ -833,9 +1035,29 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (db) {
         try {
           if (merge) {
-            await setDoc(doc(db, colName, id), cleaned, { merge: true });
+            try {
+              await withTimeout(updateDoc(doc(db, colName, id), cleaned), 4500, 'updateDoc');
+            } catch (mergeErr) {
+              const errCode = (mergeErr as { code?: string })?.code;
+              if (errCode === 'not-found') {
+                // Never recreate deleted exam sessions from partial heartbeat/progress merges
+                if (colName === COLLECTIONS.sessions) {
+                  return false;
+                }
+                await withTimeout(
+                  setDoc(doc(db, colName, id), cleaned, { merge: true }),
+                  4500,
+                  'setDoc(merge)'
+                );
+              } else {
+                throw mergeErr;
+              }
+            }
           } else {
-            await setDoc(doc(db, colName, id), cleaned);
+            await withTimeout(setDoc(doc(db, colName, id), cleaned), 4500, 'setDoc');
+            if (colName === COLLECTIONS.sessions) {
+              remoteConfirmedSessionIdsRef.current.add(id);
+            }
           }
           setDbStatus((prev) => ({
             ...prev,
@@ -844,50 +1066,52 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }));
           return true;
         } catch {
-          pendingOpsRef.current.push({
+          queuePendingOp({
             type: merge ? 'merge' : 'set',
             colName,
             id,
             data: cleaned,
           });
-          savePendingOps();
           return false;
         }
       }
 
       if (!isLocalForced()) {
-        pendingOpsRef.current.push({
+        queuePendingOp({
           type: merge ? 'merge' : 'set',
           colName,
           id,
           data: cleaned,
         });
-        savePendingOps();
       }
       return false;
     },
-    [notifyBroadcast, savePendingOps]
+    [notifyBroadcast, queuePendingOp]
   );
 
   const removeDoc = useCallback(
     async (colName: string, id: string) => {
       notifyBroadcast();
+      if (colName === COLLECTIONS.sessions) {
+        remoteConfirmedSessionIdsRef.current.delete(id);
+      }
       const db = firestoreRef.current;
       if (db) {
         try {
-          await deleteDoc(doc(db, colName, id));
+          await withTimeout(deleteDoc(doc(db, colName, id)), 4500, 'deleteDoc');
           setDbStatus((prev) => ({
             ...prev,
             lastCheckedAt: Date.now(),
             syncVersion: prev.syncVersion + 1,
           }));
         } catch {
-          pendingOpsRef.current.push({ type: 'delete', colName, id });
-          savePendingOps();
+          queuePendingOp({ type: 'delete', colName, id });
         }
+      } else if (!isLocalForced()) {
+        queuePendingOp({ type: 'delete', colName, id });
       }
     },
-    [notifyBroadcast, savePendingOps]
+    [notifyBroadcast, queuePendingOp]
   );
 
   const broadcastGlobalUpdate = useCallback(
@@ -955,17 +1179,20 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           const batch = writeBatch(db);
           items.forEach((u) => batch.set(doc(db, COLLECTIONS.users, u.id), stripUndefinedDeep(u)));
-          await batch.commit();
+          await withTimeout(batch.commit(), 6000, 'bulkImportUsers');
         } catch {
           items.forEach((u) =>
-            pendingOpsRef.current.push({ type: 'set', colName: COLLECTIONS.users, id: u.id, data: u })
+            queuePendingOp({ type: 'set', colName: COLLECTIONS.users, id: u.id, data: stripUndefinedDeep(u) })
           );
-          savePendingOps();
         }
+      } else if (!isLocalForced()) {
+        items.forEach((u) =>
+          queuePendingOp({ type: 'set', colName: COLLECTIONS.users, id: u.id, data: stripUndefinedDeep(u) })
+        );
       }
       void broadcastGlobalUpdate('user_update', `${items.length} akun guru/operator diimpor`);
     },
-    [broadcastGlobalUpdate, notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, notifyBroadcast, queuePendingOp, updateLocalSnapshotKey]
   );
 
   const upsertSubject = useCallback(
@@ -1053,17 +1280,30 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           const batch = writeBatch(db);
           items.forEach((s) => batch.set(doc(db, COLLECTIONS.students, s.id), stripUndefinedDeep(s)));
-          await batch.commit();
+          await withTimeout(batch.commit(), 6000, 'bulkImportStudents');
         } catch {
           items.forEach((s) =>
-            pendingOpsRef.current.push({ type: 'set', colName: COLLECTIONS.students, id: s.id, data: s })
+            queuePendingOp({
+              type: 'set',
+              colName: COLLECTIONS.students,
+              id: s.id,
+              data: stripUndefinedDeep(s),
+            })
           );
-          savePendingOps();
         }
+      } else if (!isLocalForced()) {
+        items.forEach((s) =>
+          queuePendingOp({
+            type: 'set',
+            colName: COLLECTIONS.students,
+            id: s.id,
+            data: stripUndefinedDeep(s),
+          })
+        );
       }
       void broadcastGlobalUpdate('settings_update', `${items.length} data peserta ujian diimpor`);
     },
-    [broadcastGlobalUpdate, notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, notifyBroadcast, queuePendingOp, updateLocalSnapshotKey]
   );
 
   const upsertBank = useCallback(
@@ -1093,12 +1333,77 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const upsertSchedule = useCallback(
     async (schedule: ExamSchedule) => {
       const prev = stateRef.current.schedules;
+      const existingSchedule = prev.find((x) => x.id === schedule.id);
       const idx = prev.findIndex((x) => x.id === schedule.id);
       const next =
         idx >= 0 ? prev.map((x) => (x.id === schedule.id ? schedule : x)) : [...prev, schedule];
       updateLocalSnapshotKey('schedules', next);
       setSchedules(next);
       await persistDoc(COLLECTIONS.schedules, schedule.id, schedule);
+
+      // Automatically finalize any orphaned active sessions when a schedule is stopped or finished
+      const transitionedToClosed =
+        (schedule.status === 'Dihentikan' || schedule.status === 'Selesai') &&
+        existingSchedule?.status !== schedule.status;
+      if (transitionedToClosed) {
+        const activeInSchedule = stateRef.current.sessions.filter(
+          (s) => s.scheduleId === schedule.id && s.status === 'Mengerjakan'
+        );
+        if (activeInSchedule.length > 0) {
+          const bank = stateRef.current.banks.find((b) => b.id === schedule.bankId);
+          const now = Date.now();
+          const finalById = new Map<string, ExamSession>();
+          for (const activeSess of activeInSchedule) {
+            const scores = resolveSessionScore(activeSess, bank);
+            const finishedSess: ExamSession = {
+              ...activeSess,
+              status: 'Selesai',
+              finishedAt: activeSess.finishedAt ?? now,
+              answeredCount: scores.answeredCount,
+              skorOtomatis: scores.skorOtomatis,
+              nilaiAkhir: scores.nilaiAkhir,
+              perluKoreksiEsai: scores.perluKoreksiEsai,
+              cameraActive: false,
+              lastHeartbeat: now,
+              violationLogs: [
+                ...(activeSess.violationLogs ?? []),
+                {
+                  timestamp: now,
+                  reason:
+                    schedule.status === 'Dihentikan'
+                      ? 'Jadwal ujian dihentikan oleh pengawas'
+                      : 'Jadwal ujian ditutup otomatis',
+                },
+              ],
+            };
+            finalById.set(activeSess.id, finishedSess);
+          }
+
+          const updatedSessions = stateRef.current.sessions.map((s) => finalById.get(s.id) ?? s);
+          updateLocalSnapshotKey('sessions', updatedSessions);
+          setSessions(updatedSessions);
+          for (const finishedSess of finalById.values()) {
+            void persistDoc(
+              COLLECTIONS.sessions,
+              finishedSess.id,
+              {
+                id: finishedSess.id,
+                status: finishedSess.status,
+                finishedAt: finishedSess.finishedAt,
+                answeredCount: finishedSess.answeredCount,
+                skorOtomatis: finishedSess.skorOtomatis,
+                nilaiAkhir: finishedSess.nilaiAkhir,
+                perluKoreksiEsai: finishedSess.perluKoreksiEsai,
+                cameraActive: false,
+                lastHeartbeat: finishedSess.lastHeartbeat,
+                violationLogs: finishedSess.violationLogs,
+              },
+              true
+            );
+          }
+        }
+      }
+
       void broadcastGlobalUpdate(
         'schedule_update',
         `Jadwal "${schedule.judul}" (${schedule.mapelNama}) berstatus ${schedule.status}`
@@ -1122,12 +1427,37 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     async (session: ExamSession): Promise<boolean> => {
       const prev = stateRef.current.sessions;
       const existing = prev.find((x) => x.id === session.id);
-      const next = existing
+      if (!existing && session.status === 'Mengerjakan') {
+        remoteConfirmedSessionIdsRef.current.delete(session.id);
+      }
+
+      const normNo = normalizeParticipantNumber(session.noPeserta);
+      const isFinalizing = session.status === 'Selesai' || session.status === 'Dikeluarkan';
+      const duplicateIdsToRemove = isFinalizing
+        ? prev
+            .filter(
+              (x) =>
+                x.id !== session.id &&
+                x.scheduleId === session.scheduleId &&
+                normalizeParticipantNumber(x.noPeserta) === normNo &&
+                x.status === 'Mengerjakan'
+            )
+            .map((x) => x.id)
+        : [];
+      const dupSet = new Set(duplicateIdsToRemove);
+
+      const baseNext = existing
         ? prev.map((x) => (x.id === session.id ? session : x))
         : [...prev, session];
+      const next = dupSet.size > 0 ? baseNext.filter((x) => !dupSet.has(x.id)) : baseNext;
+
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
       const synced = await persistDoc(COLLECTIONS.sessions, session.id, session);
+      for (const dupId of duplicateIdsToRemove) {
+        void removeDoc(COLLECTIONS.sessions, dupId);
+      }
+
       if (!existing) {
         void broadcastGlobalUpdate(
           'session_control',
@@ -1141,13 +1471,17 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       return synced;
     },
-    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, persistDoc, removeDoc, updateLocalSnapshotKey]
   );
 
   const patchSession = useCallback(
     async (id: string, partial: Partial<ExamSession>): Promise<boolean> => {
       const prev = stateRef.current.sessions;
       const target = prev.find((x) => x.id === id);
+      if (!canApplySessionPatch(target, partial)) {
+        return false;
+      }
+
       const next = prev.map((x) => (x.id === id ? { ...x, ...partial } : x));
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
@@ -1257,16 +1591,15 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             const chunk = updatedTargets.slice(i, i + CHUNK_SIZE);
             const batch = writeBatch(db);
             chunk.forEach((item) => {
-              batch.set(
+              batch.update(
                 doc(db, COLLECTIONS.sessions, item.id),
                 stripUndefinedDeep({ id: item.id, proctorWarnings: item.proctorWarnings }) as Record<
                   string,
                   unknown
-                >,
-                { merge: true }
+                >
               );
             });
-            await batch.commit();
+            await withTimeout(batch.commit(), 5000, 'sendBulkProctorWarnings');
           }
           setDbStatus((prevStatus) => ({
             ...prevStatus,
@@ -1274,16 +1607,24 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             syncVersion: prevStatus.syncVersion + 1,
           }));
         } catch {
-          updatedTargets.forEach((item) => {
-            pendingOpsRef.current.push({
-              type: 'merge',
-              colName: COLLECTIONS.sessions,
-              id: item.id,
-              data: stripUndefinedDeep({ id: item.id, proctorWarnings: item.proctorWarnings }),
-            });
-          });
-          savePendingOps();
+          for (const item of updatedTargets) {
+            await persistDoc(
+              COLLECTIONS.sessions,
+              item.id,
+              { id: item.id, proctorWarnings: item.proctorWarnings },
+              true
+            );
+          }
         }
+      } else if (!isLocalForced()) {
+        updatedTargets.forEach((item) => {
+          queuePendingOp({
+            type: 'merge',
+            colName: COLLECTIONS.sessions,
+            id: item.id,
+            data: stripUndefinedDeep({ id: item.id, proctorWarnings: item.proctorWarnings }),
+          });
+        });
       }
 
       void broadcastGlobalUpdate(
@@ -1293,16 +1634,31 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       );
       return { sentCount: updatedTargets.length };
     },
-    [broadcastGlobalUpdate, notifyBroadcast, savePendingOps, updateLocalSnapshotKey]
+    [broadcastGlobalUpdate, notifyBroadcast, persistDoc, queuePendingOp, updateLocalSnapshotKey]
   );
 
   const deleteSession = useCallback(
     async (id: string) => {
       const target = stateRef.current.sessions.find((x) => x.id === id);
-      const next = stateRef.current.sessions.filter((x) => x.id !== id);
+      const normNo = target ? normalizeParticipantNumber(target.noPeserta) : '';
+      const relatedIds = target
+        ? stateRef.current.sessions
+            .filter(
+              (x) =>
+                x.id === id ||
+                (x.scheduleId === target.scheduleId &&
+                  normNo !== '' &&
+                  normalizeParticipantNumber(x.noPeserta) === normNo)
+            )
+            .map((x) => x.id)
+        : [id];
+      const relatedSet = new Set(relatedIds);
+      const next = stateRef.current.sessions.filter((x) => !relatedSet.has(x.id));
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
-      await removeDoc(COLLECTIONS.sessions, id);
+      for (const delId of relatedSet) {
+        await removeDoc(COLLECTIONS.sessions, delId);
+      }
       void broadcastGlobalUpdate(
         'session_control',
         target
@@ -1536,6 +1892,8 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         sheetsConfig,
         refreshFromServer,
         flushPendingWrites: flushPendingOps,
+        isSessionRemoteConfirmed,
+        hasPendingSessionWrite,
         broadcastGlobalUpdate,
         testAndSaveFirebaseConfig,
         forceLocalMode,

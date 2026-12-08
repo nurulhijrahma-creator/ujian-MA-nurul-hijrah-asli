@@ -18,6 +18,12 @@ import { useCbtStore } from '../../services/cbtStore';
 import { unlockExamAlarmAudio } from '../../services/alarmAudioService';
 import { isMediaStreamActive } from '../../utils/examSecurity';
 import { generateQuestionAndOptionOrders } from '../../utils/scoring';
+import {
+  buildCanonicalSessionId,
+  findMatchingStudentSessions,
+  normalizeParticipantNumber,
+  pickPrimarySession,
+} from '../../utils/sessionLifecycle';
 import type { ExamSchedule, ExamSession } from '../../types';
 
 interface StudentLoginPageProps {
@@ -30,6 +36,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
   onStartExam,
 }) => {
   const {
+    loading,
     classes,
     schedules,
     banks,
@@ -117,10 +124,22 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       return false;
     }
 
-    setCameraState('requesting');
-    setCameraErrorMsg('');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+    const acquireWithTimeout = async (constraints: MediaStreamConstraints): Promise<MediaStream> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          navigator.mediaDevices.getUserMedia(constraints),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('CameraTimeout')), 10_000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    const constraintLevels: MediaStreamConstraints[] = [
+      {
         video: {
           facingMode: 'user',
           width: { ideal: 480, max: 640 },
@@ -128,12 +147,40 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
           frameRate: { ideal: 12, max: 15 },
         },
         audio: false,
-      });
+      },
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false },
+    ];
+
+    setCameraState('requesting');
+    setCameraErrorMsg('');
+    try {
+      let stream: MediaStream | null = null;
+      let lastErr: unknown = null;
+
+      for (const constraints of constraintLevels) {
+        try {
+          stream = await acquireWithTimeout(constraints);
+          break;
+        } catch (err) {
+          lastErr = err;
+          const name = err instanceof Error ? err.name : '';
+          if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+            throw err;
+          }
+        }
+      }
+
+      if (!stream) {
+        throw lastErr ?? new Error('CameraUnavailable');
+      }
 
       if (!isMediaStreamActive(stream)) {
         stream.getTracks().forEach((t) => t.stop());
         setCameraState('error');
-        setCameraErrorMsg('Kamera tidak mengirimkan video aktif. Pastikan kamera tidak sedang dipakai aplikasi lain.');
+        setCameraErrorMsg(
+          'Kamera tidak mengirimkan video aktif. Pastikan kamera tidak sedang dipakai aplikasi lain.'
+        );
         return false;
       }
 
@@ -145,17 +192,25 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       stream.getVideoTracks().forEach((track) => {
         track.onended = () => {
           setCameraState('error');
-          setCameraErrorMsg('Koneksi kamera terputus. Aktifkan kembali kamera sebelum memulai ujian.');
+          setCameraErrorMsg(
+            'Koneksi kamera terputus. Aktifkan kembali kamera sebelum memulai ujian.'
+          );
         };
       });
 
       setCameraState('active');
       setCameraErrorMsg('');
       return true;
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const name = err instanceof Error ? err.name : '';
       setCameraState('error');
       setCameraErrorMsg(
-        'Izin kamera ditolak atau kamera tidak ditemukan. Anda wajib menyalakan kamera untuk memulai ujian.'
+        msg === 'CameraTimeout'
+          ? 'Permintaan kamera melebihi batas waktu. Periksa izin kamera di browser, lalu coba lagi.'
+          : name === 'NotAllowedError' || name === 'PermissionDeniedError'
+            ? 'Izin kamera ditolak oleh browser. Izinkan akses kamera pada pengaturan situs lalu tekan Aktifkan Kamera.'
+            : 'Izin kamera ditolak atau kamera tidak ditemukan. Anda wajib menyalakan kamera untuk memulai ujian.'
       );
       return false;
     }
@@ -217,12 +272,12 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       return;
     }
 
-    // Resume existing active session check before locking into exam
-    const existing = sessions.find(
-      (s) =>
-        s.scheduleId === schedule.id &&
-        s.noPeserta.toLowerCase() === noPeserta.trim().toLowerCase()
-    );
+    // Resume / check existing sessions for this participant & schedule (canonical precedence)
+    const matchingSessions = findMatchingStudentSessions(sessions, schedule.id, noPeserta);
+    const existing =
+      matchingSessions.length > 0
+        ? matchingSessions.reduce((best, cur) => pickPrimarySession(best, cur))
+        : undefined;
 
     if (existing && existing.status === 'Selesai') {
       setError(
@@ -240,31 +295,42 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
 
     setSubmitting(true);
     try {
+      // Trigger fullscreen synchronously during user click gesture before async awaits
+      if (document.fullscreenEnabled && !document.fullscreenElement) {
+        void document.documentElement.requestFullscreen().catch(() => {});
+      }
+
       // Mandatory camera gate: students CANNOT start exam unless camera is verified active
       const camOk = await requestCameraAccess();
       if (!camOk) {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => {});
+        }
         setError(
           'Kamera wajib dinyalakan sebelum memulai ujian. Aktifkan kamera terlebih dahulu, lalu tekan Lanjutkan.'
         );
         return;
       }
 
-      // Attempt native fullscreen entry immediately on start action
+      // Retry native fullscreen once more if camera prompt exited or delayed it
       try {
         if (document.fullscreenEnabled && !document.fullscreenElement) {
           await document.documentElement.requestFullscreen();
         }
       } catch {
-        // ExamRoomPage will reinforce fullscreen lock overlay if browser prevented async fullscreen
+        // ExamRoomPage handles restricted iframe/browser fallback cleanly
       }
 
       // Release login preview camera tracks cleanly so ExamRoomPage acquires camera without conflict
       stopPreviewStream();
 
+      const canonicalNo = normalizeParticipantNumber(noPeserta);
+
       if (existing && existing.status === 'Mengerjakan') {
         const resumed: ExamSession = {
           ...existing,
           namaSiswa: namaSiswa.trim(),
+          noPeserta: canonicalNo,
           kelasId: matchedScheduledClass.id,
           kelasNama: matchedScheduledClass.nama,
           cameraActive: true,
@@ -281,16 +347,16 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
         schedule.jumlahSoal,
         schedule.acakSoal,
         schedule.acakOpsi,
-        `${schedule.id}:${noPeserta.trim().toUpperCase()}`
+        `${schedule.id}:${canonicalNo}`
       );
 
       const newSession: ExamSession = {
-        id: `ses_${schedule.id}_${noPeserta.trim().replace(/[^a-zA-Z0-9_-]/g, '')}_${Date.now().toString(36)}`,
+        id: buildCanonicalSessionId(schedule.id, canonicalNo),
         scheduleId: schedule.id,
         scheduleJudul: schedule.judul,
         mapelNama: schedule.mapelNama,
         namaSiswa: namaSiswa.trim(),
-        noPeserta: noPeserta.trim(),
+        noPeserta: canonicalNo,
         kelasId: matchedScheduledClass.id,
         kelasNama: matchedScheduledClass.nama,
         status: 'Mengerjakan',
@@ -476,7 +542,9 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
                   className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#047857] focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 >
                   {activeSchedules.length === 0 ? (
-                    <option value="">Tidak ada jadwal ujian aktif</option>
+                    <option value="">
+                      {loading ? 'Memuat jadwal ujian dari server...' : 'Tidak ada jadwal ujian aktif'}
+                    </option>
                   ) : (
                     activeSchedules.map((sch) => (
                       <option key={sch.id} value={sch.id}>
@@ -620,12 +688,16 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
             <button
               type="submit"
               data-testid="student-start-exam-btn"
-              disabled={activeSchedules.length === 0 || submitting}
+              disabled={loading || activeSchedules.length === 0 || submitting}
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#047857] py-3 text-sm font-semibold text-white shadow-sm hover:bg-[#065f46] disabled:bg-slate-300 disabled:cursor-not-allowed transition-colors min-h-[48px]"
             >
               <UserCheck className="h-4 w-4" aria-hidden="true" />
               <span>
-                {submitting ? 'Memverifikasi Kamera & Membuka Ujian...' : 'Lanjutkan'}
+                {loading && activeSchedules.length === 0
+                  ? 'Memuat Jadwal Ujian...'
+                  : submitting
+                    ? 'Memverifikasi Kamera & Membuka Ujian...'
+                    : 'Lanjutkan'}
               </span>
             </button>
           </form>

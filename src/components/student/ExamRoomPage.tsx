@@ -181,6 +181,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const seenUnreadWarningIdsRef = useRef<Set<string>>(new Set());
   const sessionRef = useRef(session);
   sessionRef.current = session;
+  const lastProactiveSyncAtRef = useRef(0);
 
   const bank = banks.find((b) => b.id === liveSchedule.bankId);
   const orderedQuestions = useMemo(() => {
@@ -381,21 +382,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         cameraActive: false,
       };
 
-      const synced = await persistSessionUpdate(finalSession, {
-        status: finalStatus,
-        finishedAt: finalSession.finishedAt,
-        answers: finalSession.answers,
-        questionOrder: finalSession.questionOrder,
-        optionOrders: finalSession.optionOrders,
-        totalQuestions: finalSession.totalQuestions,
-        skorManual: finalSession.skorManual,
-        answeredCount: finalSession.answeredCount,
-        skorOtomatis: finalSession.skorOtomatis,
-        nilaiAkhir: finalSession.nilaiAkhir,
-        perluKoreksiEsai: finalSession.perluKoreksiEsai,
-        violationLogs: nextLogs,
-        cameraActive: false,
-      });
+      const synced = await persistSessionUpdate(finalSession);
       setSubmissionSyncState(synced ? 'synced' : 'queued');
 
       if (sheetsConfig.autoSyncOnSubmit && sheetsConfig.webhookUrl) {
@@ -563,8 +550,37 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         );
       }
     }
-    if (liveSchedule.status === 'Dihentikan' && sessionRef.current.status === 'Mengerjakan') {
-      void finalizeExam('Selesai', 'Jadwal ujian dihentikan oleh pengawas');
+    if (
+      (liveSchedule.status === 'Dihentikan' || liveSchedule.status === 'Selesai') &&
+      sessionRef.current.status === 'Mengerjakan'
+    ) {
+      void finalizeExam(
+        'Selesai',
+        liveSchedule.status === 'Dihentikan'
+          ? 'Jadwal ujian dihentikan oleh pengawas'
+          : 'Jadwal ujian telah ditutup'
+      );
+    }
+
+    // Proactively heal if student entered while offline or initial upsert was delayed and never confirmed on Firestore
+    if (
+      dbStatus.mode === 'firebase' &&
+      !liveRemoteSession &&
+      !remoteSeenRef.current &&
+      !isSessionRemoteConfirmed(session.id) &&
+      !hasPendingSessionWrite(session.id) &&
+      sessionRef.current.status === 'Mengerjakan' &&
+      !finishedOnceRef.current
+    ) {
+      const now = Date.now();
+      if (now - lastProactiveSyncAtRef.current >= 5000) {
+        lastProactiveSyncAtRef.current = now;
+        void upsertSession({
+          ...sessionRef.current,
+          lastHeartbeat: now,
+          connectionState: navigator.onLine ? 'online' : 'offline',
+        });
+      }
     }
   }, [
     bank,
@@ -578,6 +594,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     orderedQuestions,
     session.id,
     session.status,
+    upsertSession,
   ]);
 
   // Auto-retry final grade delivery if submission finished while queued/offline
@@ -588,25 +605,20 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     await flushPendingWrites();
     const latestBank = banks.find((b) => b.id === liveSchedule.bankId);
     const resolved = resolveSessionScore(cur, latestBank);
-    const synced = await patchSession(cur.id, {
-      status: cur.status,
+    const healedSession: ExamSession = {
+      ...cur,
       finishedAt: cur.finishedAt ?? Date.now(),
-      answers: cur.answers,
-      questionOrder: cur.questionOrder,
-      optionOrders: cur.optionOrders,
-      totalQuestions: cur.totalQuestions,
-      skorManual: cur.skorManual,
       answeredCount: resolved.answeredCount,
       skorOtomatis: resolved.skorOtomatis,
       nilaiAkhir: resolved.nilaiAkhir,
       perluKoreksiEsai: resolved.perluKoreksiEsai,
-      violationLogs: cur.violationLogs,
       cameraActive: false,
       lastHeartbeat: Date.now(),
       connectionState: 'online',
-    });
+    };
+    const synced = await persistSessionUpdate(healedSession);
     setSubmissionSyncState(synced ? 'synced' : 'queued');
-  }, [banks, flushPendingWrites, liveSchedule.bankId, patchSession]);
+  }, [banks, flushPendingWrites, liveSchedule.bankId, persistSessionUpdate]);
 
   useEffect(() => {
     if (
@@ -740,6 +752,17 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     [addSurveillanceMedia, liveSchedule.id]
   );
 
+  const persistSessionUpdateRef = useRef(persistSessionUpdate);
+  persistSessionUpdateRef.current = persistSessionUpdate;
+  const patchSessionRef = useRef(patchSession);
+  patchSessionRef.current = patchSession;
+  const takeAndUploadSnapshotRef = useRef(takeAndUploadSnapshot);
+  takeAndUploadSnapshotRef.current = takeAndUploadSnapshot;
+  const addSurveillanceMediaRef = useRef(addSurveillanceMedia);
+  addSurveillanceMediaRef.current = addSurveillanceMedia;
+  const upsertWebRtcSignalRef = useRef(upsertWebRtcSignal);
+  upsertWebRtcSignalRef.current = upsertWebRtcSignal;
+
   // Mandatory Camera + WebRTC P2P + Periodic Snapshot / 360p Recorder lifecycle
   useEffect(() => {
     if (session.status !== 'Mengerjakan' || resetByProctorMsg) return;
@@ -749,13 +772,16 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     const effectiveCamMode =
       liveSchedule.modeKamera === 'off' ? 'snapshot' : liveSchedule.modeKamera;
 
-    const acquireWithTimeout = async (constraints: MediaStreamConstraints): Promise<MediaStream> => {
+    const acquireWithTimeout = async (
+      constraints: MediaStreamConstraints,
+      timeoutMs: number
+    ): Promise<MediaStream> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
           navigator.mediaDevices.getUserMedia(constraints),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('CameraTimeout')), 10_000);
+            timer = setTimeout(() => reject(new Error('CameraTimeout')), timeoutMs);
           }),
         ]);
       } finally {
@@ -777,18 +803,21 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       await new Promise((r) => setTimeout(r, 150));
       if (!active) return;
 
-      const constraintLevels: MediaStreamConstraints[] = [
+      const constraintLevels: Array<{ constraints: MediaStreamConstraints; timeoutMs: number }> = [
         {
-          video: {
-            facingMode: 'user',
-            width: { ideal: 480, max: 640 },
-            height: { ideal: 360, max: 360 },
-            frameRate: { ideal: 12, max: 15 },
+          constraints: {
+            video: {
+              facingMode: 'user',
+              width: { ideal: 480, max: 640 },
+              height: { ideal: 360, max: 360 },
+              frameRate: { ideal: 12, max: 15 },
+            },
+            audio: false,
           },
-          audio: false,
+          timeoutMs: 6000,
         },
-        { video: { facingMode: 'user' }, audio: false },
-        { video: true, audio: false },
+        { constraints: { video: { facingMode: 'user' }, audio: false }, timeoutMs: 4000 },
+        { constraints: { video: true, audio: false }, timeoutMs: 4000 },
       ];
 
       try {
@@ -798,17 +827,22 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
 
         for (let attempt = 0; attempt < 2 && !stream; attempt++) {
           if (attempt > 0) {
-            await new Promise((r) => setTimeout(r, 450));
+            await new Promise((r) => setTimeout(r, 400));
             if (!active) break;
           }
-          for (const constraints of constraintLevels) {
+          for (const level of constraintLevels) {
             try {
-              stream = await acquireWithTimeout(constraints);
+              stream = await acquireWithTimeout(level.constraints, level.timeoutMs);
               break;
             } catch (err) {
               lastErr = err;
               const name = err instanceof Error ? err.name : '';
-              if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+              const msg = err instanceof Error ? err.message : '';
+              if (
+                name === 'NotAllowedError' ||
+                name === 'PermissionDeniedError' ||
+                msg === 'CameraTimeout'
+              ) {
                 throw err;
               }
             }
@@ -845,7 +879,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             setCameraError(
               'Koneksi kamera terputus saat ujian berlangsung. Nyalakan kembali kamera untuk membuka soal.'
             );
-            void patchSession(sessionRef.current.id, { cameraActive: false });
+            void patchSessionRef.current(sessionRef.current.id, { cameraActive: false });
           };
         });
 
@@ -858,7 +892,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           if (!active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
             return;
           }
-          void takeAndUploadSnapshot('Foto Awal Ujian').then((url) => {
+          void takeAndUploadSnapshotRef.current('Foto Awal Ujian').then((url) => {
             if (!url || !active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
               return;
             }
@@ -867,7 +901,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               lastSnapshotUrl: url,
               cameraActive: true,
             };
-            void persistSessionUpdate(updated, {
+            void persistSessionUpdateRef.current(updated, {
               lastSnapshotUrl: url,
               cameraActive: true,
             });
@@ -879,7 +913,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
           if (!active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
             return;
           }
-          void takeAndUploadSnapshot('Snapshot Berkala (3 Menit)').then((url) => {
+          void takeAndUploadSnapshotRef.current('Snapshot Berkala (3 Menit)').then((url) => {
             if (!url || !active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
               return;
             }
@@ -888,7 +922,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               lastSnapshotUrl: url,
               cameraActive: true,
             };
-            void persistSessionUpdate(updated, {
+            void persistSessionUpdateRef.current(updated, {
               lastSnapshotUrl: url,
               cameraActive: true,
             });
@@ -915,7 +949,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 sdpMid: ev.candidate.sdpMid,
                 sdpMLineIndex: ev.candidate.sdpMLineIndex,
               });
-              void upsertWebRtcSignal({
+              void upsertWebRtcSignalRef.current({
                 id: sessionRef.current.id,
                 sessionId: sessionRef.current.id,
                 scheduleId: liveSchedule.id,
@@ -931,7 +965,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
 
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
-          await upsertWebRtcSignal({
+          await upsertWebRtcSignalRef.current({
             id: sessionRef.current.id,
             sessionId: sessionRef.current.id,
             scheduleId: liveSchedule.id,
@@ -961,7 +995,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 'webm'
               ).then((uploaded) => {
                 if (!uploaded.url || !active || finishedOnceRef.current) return;
-                void addSurveillanceMedia({
+                void addSurveillanceMediaRef.current({
                   id: `vid_${Date.now().toString(36)}`,
                   sessionId: sessionRef.current.id,
                   scheduleId: liveSchedule.id,
@@ -1009,16 +1043,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       streamRef.current = null;
     };
   }, [
-    addSurveillanceMedia,
     cameraRetryTick,
     liveSchedule.id,
     liveSchedule.modeKamera,
-    patchSession,
-    persistSessionUpdate,
     resetByProctorMsg,
     session.status,
-    takeAndUploadSnapshot,
-    upsertWebRtcSignal,
   ]);
 
   // Apply WebRTC proctor answer & ICE candidates if present

@@ -12,7 +12,8 @@ import {
   type PendingWriteOp,
 } from './sessionLifecycle';
 import { normalizeSession } from './firestoreNormalizers';
-import type { ExamSchedule, ExamSession } from '../types';
+import { analyzeExamItems, calculateSessionScore, resolveSessionScore } from './scoring';
+import type { ExamSchedule, ExamSession, QuestionBank, QuestionItem } from '../types';
 
 function makeSession(overrides: Partial<ExamSession> = {}): ExamSession {
   return {
@@ -221,4 +222,87 @@ test('shouldConfirmProctorReset never kicks student out when session was not yet
     }),
     true
   );
+});
+
+test('scoring helpers safely handle malformed or partial sessions lacking questionOrder or answers', () => {
+  const questions: QuestionItem[] = [
+    {
+      id: 'q1',
+      tipe: 'PG',
+      pertanyaan: '1 + 1 = ?',
+      opsi: { A: '1', B: '2', C: '3', D: '4' },
+      kunciPG: 'B',
+      bobot: 1,
+    },
+    {
+      id: 'q2',
+      tipe: 'PG',
+      pertanyaan: '2 + 2 = ?',
+      opsi: { A: '3', B: '4', C: '5', D: '6' },
+      kunciPG: 'B',
+      bobot: 1,
+    },
+  ];
+  const bank: QuestionBank = {
+    id: 'b1',
+    judul: 'Matematika',
+    mapelId: 'm1',
+    mapelNama: 'Matematika',
+    tingkat: 'XII',
+    guruId: 'g1',
+    guruNama: 'Guru',
+    questions,
+    updatedAt: 1000,
+  };
+
+  const malformed = {
+    ...makeSession({ status: 'Selesai', nilaiAkhir: 0, skorOtomatis: 0, answeredCount: 0 }),
+    questionOrder: undefined as unknown as string[],
+    answers: undefined as unknown as ExamSession['answers'],
+    skorManual: undefined as unknown as Record<string, number>,
+  };
+
+  const resolvedEmpty = resolveSessionScore(malformed, bank);
+  assert.equal(resolvedEmpty.nilaiAkhir, 0);
+  assert.equal(resolvedEmpty.answeredCount, 0);
+
+  const partialWithAnswers: ExamSession = {
+    ...malformed,
+    answers: { q1: { pg: 'B' } },
+  };
+  const resolvedPartial = resolveSessionScore(partialWithAnswers, bank);
+  assert.equal(resolvedPartial.nilaiAkhir, 100);
+  assert.equal(resolvedPartial.answeredCount, 1);
+
+  const calc = calculateSessionScore(questions, undefined, undefined, undefined);
+  assert.equal(calc.nilaiAkhir, 0);
+
+  const analysis = analyzeExamItems(questions, [malformed, partialWithAnswers]);
+  assert.equal(analysis.length, 2);
+  assert.equal(analysis[0].attempts, 1);
+  assert.equal(analysis[0].correctCount, 1);
+});
+
+test('in-flight op coalesced over pendingOps prevents onSnapshot from reverting status or hiding active student', () => {
+  const started = makeSession({ id: 'ses_jdw1_NH077', noPeserta: 'NH-2026-077', status: 'Mengerjakan' });
+  let effectiveOps: PendingWriteOp[] = [
+    { type: 'set', colName: 'cbt_sessions', id: started.id, data: started },
+  ];
+  const inFlightFinish: PendingWriteOp = {
+    type: 'set',
+    colName: 'cbt_sessions',
+    id: started.id,
+    data: { ...started, status: 'Selesai', nilaiAkhir: 95, answeredCount: 2 },
+  };
+  effectiveOps = enqueueCoalescedPendingOp(effectiveOps, inFlightFinish);
+
+  const merged = applyPendingOpsToCollection(
+    'cbt_sessions',
+    [started],
+    effectiveOps,
+    normalizeSession
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].status, 'Selesai');
+  assert.equal(merged[0].nilaiAkhir, 95);
 });

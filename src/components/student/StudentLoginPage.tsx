@@ -124,13 +124,16 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       return false;
     }
 
-    const acquireWithTimeout = async (constraints: MediaStreamConstraints): Promise<MediaStream> => {
+    const acquireWithTimeout = async (
+      constraints: MediaStreamConstraints,
+      timeoutMs: number
+    ): Promise<MediaStream> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
           navigator.mediaDevices.getUserMedia(constraints),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('CameraTimeout')), 10_000);
+            timer = setTimeout(() => reject(new Error('CameraTimeout')), timeoutMs);
           }),
         ]);
       } finally {
@@ -138,18 +141,21 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       }
     };
 
-    const constraintLevels: MediaStreamConstraints[] = [
+    const constraintLevels: Array<{ constraints: MediaStreamConstraints; timeoutMs: number }> = [
       {
-        video: {
-          facingMode: 'user',
-          width: { ideal: 480, max: 640 },
-          height: { ideal: 360, max: 360 },
-          frameRate: { ideal: 12, max: 15 },
+        constraints: {
+          video: {
+            facingMode: 'user',
+            width: { ideal: 480, max: 640 },
+            height: { ideal: 360, max: 360 },
+            frameRate: { ideal: 12, max: 15 },
+          },
+          audio: false,
         },
-        audio: false,
+        timeoutMs: 6000,
       },
-      { video: { facingMode: 'user' }, audio: false },
-      { video: true, audio: false },
+      { constraints: { video: { facingMode: 'user' }, audio: false }, timeoutMs: 4000 },
+      { constraints: { video: true, audio: false }, timeoutMs: 4000 },
     ];
 
     setCameraState('requesting');
@@ -158,14 +164,19 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       let stream: MediaStream | null = null;
       let lastErr: unknown = null;
 
-      for (const constraints of constraintLevels) {
+      for (const level of constraintLevels) {
         try {
-          stream = await acquireWithTimeout(constraints);
+          stream = await acquireWithTimeout(level.constraints, level.timeoutMs);
           break;
         } catch (err) {
           lastErr = err;
           const name = err instanceof Error ? err.name : '';
-          if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          const msg = err instanceof Error ? err.message : '';
+          if (
+            name === 'NotAllowedError' ||
+            name === 'PermissionDeniedError' ||
+            msg === 'CameraTimeout'
+          ) {
             throw err;
           }
         }
@@ -312,10 +323,13 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
         return;
       }
 
-      // Retry native fullscreen once more if camera prompt exited or delayed it
+      // Retry native fullscreen once more if camera prompt exited or delayed it (bounded to 800ms)
       try {
         if (document.fullscreenEnabled && !document.fullscreenElement) {
-          await document.documentElement.requestFullscreen();
+          await Promise.race([
+            document.documentElement.requestFullscreen(),
+            new Promise<void>((resolve) => setTimeout(resolve, 800)),
+          ]);
         }
       } catch {
         // ExamRoomPage handles restricted iframe/browser fallback cleanly
@@ -323,6 +337,12 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
 
       // Release login preview camera tracks cleanly so ExamRoomPage acquires camera without conflict
       stopPreviewStream();
+
+      const syncSessionQuickly = (sess: ExamSession) =>
+        Promise.race([
+          upsertSession(sess).then(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+        ]);
 
       const canonicalNo = normalizeParticipantNumber(noPeserta);
 
@@ -337,7 +357,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
           lastHeartbeat: Date.now(),
           connectionState: dbStatus.mode === 'firebase' ? 'online' : 'offline',
         };
-        await upsertSession(resumed);
+        await syncSessionQuickly(resumed);
         onStartExam(resumed, schedule);
         return;
       }
@@ -379,7 +399,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
         connectionState: dbStatus.mode === 'firebase' ? 'online' : 'offline',
       };
 
-      await upsertSession(newSession);
+      await syncSessionQuickly(newSession);
       onStartExam(newSession, schedule);
     } finally {
       setSubmitting(false);

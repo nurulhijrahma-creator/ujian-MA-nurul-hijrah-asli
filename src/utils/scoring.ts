@@ -179,8 +179,8 @@ export function gradeQuestionScore(
 
 export function calculateSessionScore(
   questions: QuestionItem[],
-  questionOrder: string[],
-  answers: Record<string, StudentAnswerValue>,
+  questionOrder: string[] = [],
+  answers: Record<string, StudentAnswerValue> = {},
   skorManual: Record<string, number> = {}
 ): {
   skorOtomatis: number;
@@ -188,11 +188,16 @@ export function calculateSessionScore(
   perluKoreksiEsai: boolean;
   answeredCount: number;
 } {
-  const map = new Map(questions.map((q) => [q.id, q]));
+  const safeQuestions = Array.isArray(questions) ? questions : [];
+  const safeOrder = Array.isArray(questionOrder) ? questionOrder : [];
+  const safeAnswers = answers && typeof answers === 'object' ? answers : {};
+  const safeManual = skorManual && typeof skorManual === 'object' ? skorManual : {};
+
+  const map = new Map(safeQuestions.map((q) => [q.id, q]));
   const effectiveOrder =
-    questionOrder.length > 0
-      ? questionOrder
-      : Object.keys(answers ?? {}).filter((id) => map.has(id));
+    safeOrder.length > 0
+      ? safeOrder
+      : Object.keys(safeAnswers).filter((id) => map.has(id));
 
   let totalMax = 0;
   let autoEarned = 0;
@@ -203,7 +208,7 @@ export function calculateSessionScore(
   for (const qId of effectiveOrder) {
     const q = map.get(qId);
     if (!q) continue;
-    const ans = answers?.[qId];
+    const ans = safeAnswers[qId];
     if (isQuestionAnswered(q, ans)) answeredCount++;
 
     const res = gradeQuestionScore(q, ans);
@@ -211,8 +216,8 @@ export function calculateSessionScore(
     if (res.isAutoGraded) {
       autoEarned += res.earned;
     } else {
-      if (typeof skorManual?.[qId] === 'number') {
-        manualEarned += Math.min(res.max, Math.max(0, skorManual[qId]));
+      if (typeof safeManual[qId] === 'number') {
+        manualEarned += Math.min(res.max, Math.max(0, safeManual[qId]));
       } else {
         needsEssay = true;
       }
@@ -240,43 +245,55 @@ export function resolveSessionScore(
   answeredCount: number;
   needsSyncUpdate: boolean;
 } {
-  if (!bank || bank.questions.length === 0) {
+  const safeOrder = Array.isArray(session.questionOrder) ? session.questionOrder : [];
+  const safeAnswers =
+    session.answers && typeof session.answers === 'object' ? session.answers : {};
+  const safeManual =
+    session.skorManual && typeof session.skorManual === 'object' ? session.skorManual : {};
+  const fallbackAuto = typeof session.skorOtomatis === 'number' ? session.skorOtomatis : 0;
+  const fallbackFinal = typeof session.nilaiAkhir === 'number' ? session.nilaiAkhir : 0;
+  const fallbackAnswered =
+    typeof session.answeredCount === 'number'
+      ? session.answeredCount
+      : Object.keys(safeAnswers).length;
+
+  if (!bank || !Array.isArray(bank.questions) || bank.questions.length === 0) {
     return {
-      skorOtomatis: session.skorOtomatis,
-      nilaiAkhir: session.nilaiAkhir,
-      perluKoreksiEsai: session.perluKoreksiEsai,
-      answeredCount: session.answeredCount,
+      skorOtomatis: fallbackAuto,
+      nilaiAkhir: fallbackFinal,
+      perluKoreksiEsai: Boolean(session.perluKoreksiEsai),
+      answeredCount: fallbackAnswered,
       needsSyncUpdate: false,
     };
   }
 
   const map = new Map(bank.questions.map((q) => [q.id, q]));
   const hasMappedQuestion =
-    session.questionOrder.some((id) => map.has(id)) ||
-    Object.keys(session.answers ?? {}).some((id) => map.has(id));
+    safeOrder.some((id) => map.has(id)) ||
+    Object.keys(safeAnswers).some((id) => map.has(id));
 
   if (!hasMappedQuestion) {
     return {
-      skorOtomatis: session.skorOtomatis,
-      nilaiAkhir: session.nilaiAkhir,
-      perluKoreksiEsai: session.perluKoreksiEsai,
-      answeredCount: session.answeredCount,
+      skorOtomatis: fallbackAuto,
+      nilaiAkhir: fallbackFinal,
+      perluKoreksiEsai: Boolean(session.perluKoreksiEsai),
+      answeredCount: fallbackAnswered,
       needsSyncUpdate: false,
     };
   }
 
   const calc = calculateSessionScore(
     bank.questions,
-    session.questionOrder,
-    session.answers ?? {},
-    session.skorManual ?? {}
+    safeOrder,
+    safeAnswers,
+    safeManual
   );
 
   const needsSyncUpdate =
-    calc.nilaiAkhir !== session.nilaiAkhir ||
-    calc.skorOtomatis !== session.skorOtomatis ||
-    calc.answeredCount !== session.answeredCount ||
-    calc.perluKoreksiEsai !== session.perluKoreksiEsai;
+    calc.nilaiAkhir !== fallbackFinal ||
+    calc.skorOtomatis !== fallbackAuto ||
+    calc.answeredCount !== fallbackAnswered ||
+    calc.perluKoreksiEsai !== Boolean(session.perluKoreksiEsai);
 
   return {
     ...calc,
@@ -299,15 +316,19 @@ export function analyzeExamItems(
   questions: QuestionItem[],
   sessions: ExamSession[]
 ): ItemAnalysisRow[] {
-  const finished = sessions.filter((s) => s.status === 'Selesai' || s.status === 'Dikeluarkan');
-  return questions.map((q, idx) => {
+  const safeQuestions = Array.isArray(questions) ? questions : [];
+  const safeSessions = Array.isArray(sessions) ? sessions : [];
+  const finished = safeSessions.filter((s) => s.status === 'Selesai' || s.status === 'Dikeluarkan');
+  return safeQuestions.map((q, idx) => {
     let attempts = 0;
     let correctCount = 0;
 
     for (const s of finished) {
-      if (!s.questionOrder.includes(q.id)) continue;
+      const sOrder = Array.isArray(s.questionOrder) ? s.questionOrder : [];
+      const sAnswers = s.answers && typeof s.answers === 'object' ? s.answers : {};
+      if (!sOrder.includes(q.id) && !(sOrder.length === 0 && q.id in sAnswers)) continue;
       attempts++;
-      const res = gradeQuestionScore(q, s.answers[q.id]);
+      const res = gradeQuestionScore(q, sAnswers[q.id]);
       if (q.tipe === 'URAIAN') {
         const manual = s.skorManual?.[q.id] ?? 0;
         if (manual >= res.max * 0.6) correctCount++;

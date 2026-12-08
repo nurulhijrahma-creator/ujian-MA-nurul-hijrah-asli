@@ -97,16 +97,46 @@ function getInitialLocalSnapshot(): LocalSnapshot {
       const parsed = JSON.parse(raw) as Partial<LocalSnapshot>;
       if (Array.isArray(parsed.users) && parsed.users.length > 0) {
         return {
-          users: parsed.users,
-          subjects: parsed.subjects ?? SEED_SUBJECTS,
-          classes: parsed.classes ?? SEED_CLASSES,
-          students: parsed.students ?? SEED_STUDENTS,
-          banks: parsed.banks ?? SEED_BANKS,
-          schedules: parsed.schedules ?? SEED_SCHEDULES,
-          sessions: parsed.sessions ?? [],
-          feedbacks: parsed.feedbacks ?? [],
-          surveillance: parsed.surveillance ?? [],
-          webrtcSignals: parsed.webrtcSignals ?? [],
+          users: parsed.users.map((u, idx) =>
+            normalizeUser(u as unknown as Record<string, unknown>, (u as { id?: string })?.id || `usr_${idx}`)
+          ),
+          subjects: Array.isArray(parsed.subjects)
+            ? parsed.subjects.map((s, idx) =>
+                normalizeSubject(s as unknown as Record<string, unknown>, (s as { id?: string })?.id || `sub_${idx}`)
+              )
+            : SEED_SUBJECTS,
+          classes: Array.isArray(parsed.classes)
+            ? parsed.classes.map((c, idx) =>
+                normalizeClass(c as unknown as Record<string, unknown>, (c as { id?: string })?.id || `cls_${idx}`)
+              )
+            : SEED_CLASSES,
+          students: Array.isArray(parsed.students)
+            ? parsed.students.map((st, idx) =>
+                normalizeStudent(st as unknown as Record<string, unknown>, (st as { id?: string })?.id || `stu_${idx}`)
+              )
+            : SEED_STUDENTS,
+          banks: Array.isArray(parsed.banks)
+            ? parsed.banks.map((b, idx) =>
+                normalizeBank(b as unknown as Record<string, unknown>, (b as { id?: string })?.id || `bnk_${idx}`)
+              )
+            : SEED_BANKS,
+          schedules: Array.isArray(parsed.schedules)
+            ? parsed.schedules.map((sch, idx) =>
+                normalizeSchedule(sch as unknown as Record<string, unknown>, (sch as { id?: string })?.id || `sch_${idx}`)
+              )
+            : SEED_SCHEDULES,
+          sessions: Array.isArray(parsed.sessions)
+            ? parsed.sessions.map((ses, idx) =>
+                normalizeSession(ses as unknown as Record<string, unknown>, (ses as { id?: string })?.id || `ses_${idx}`)
+              )
+            : [],
+          feedbacks: Array.isArray(parsed.feedbacks)
+            ? parsed.feedbacks.map((fb, idx) =>
+                normalizeStudentFeedback(fb as unknown as Record<string, unknown>, (fb as { id?: string })?.id || `fb_${idx}`)
+              )
+            : [],
+          surveillance: Array.isArray(parsed.surveillance) ? parsed.surveillance : [],
+          webrtcSignals: Array.isArray(parsed.webrtcSignals) ? parsed.webrtcSignals : [],
           sheetsConfig: parsed.sheetsConfig ?? DEFAULT_SHEETS_CONFIG,
           lastBroadcast: parsed.lastBroadcast ?? null,
           syncVersion: parsed.syncVersion ?? 1,
@@ -295,6 +325,8 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     initialLocal.current.lastBroadcast?.revision ?? 0
   );
   const pendingOpsRef = useRef<PendingWriteOp[]>([]);
+  const inFlightOpsRef = useRef<Map<string, { op: PendingWriteOp; token: symbol }>>(new Map());
+  const deletedSessionIdsRef = useRef<Set<string>>(new Set());
   const remoteConfirmedSessionIdsRef = useRef<Set<string>>(new Set());
   const lastReconnectAttemptRef = useRef<number>(0);
 
@@ -329,6 +361,14 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [savePendingOps]
   );
 
+  const getEffectivePendingOps = useCallback((): PendingWriteOp[] => {
+    let combined = [...pendingOpsRef.current];
+    for (const entry of inFlightOpsRef.current.values()) {
+      combined = enqueueCoalescedPendingOp(combined, entry.op);
+    }
+    return combined;
+  }, []);
+
   const isSessionRemoteConfirmed = useCallback(
     (id: string) => remoteConfirmedSessionIdsRef.current.has(id),
     []
@@ -336,6 +376,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const hasPendingSessionWrite = useCallback(
     (id: string) =>
+      inFlightOpsRef.current.has(`${COLLECTIONS.sessions}::${id}`) ||
       pendingOpsRef.current.some(
         (op) => op.colName === COLLECTIONS.sessions && op.id === id
       ),
@@ -480,7 +521,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const list = applyPendingOpsToCollection(
                 COLLECTIONS.users,
                 rawList,
-                pendingOpsRef.current,
+                getEffectivePendingOps(),
                 normalizeUser
               );
               setUsers(list.length > 0 ? list : SEED_USERS);
@@ -494,7 +535,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const list = applyPendingOpsToCollection(
                 COLLECTIONS.subjects,
                 snap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)),
-                pendingOpsRef.current,
+                getEffectivePendingOps(),
                 normalizeSubject
               );
               setSubjects(list);
@@ -508,7 +549,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const list = applyPendingOpsToCollection(
                 COLLECTIONS.classes,
                 snap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)),
-                pendingOpsRef.current,
+                getEffectivePendingOps(),
                 normalizeClass
               );
               setClasses(list);
@@ -522,7 +563,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const list = applyPendingOpsToCollection(
                 COLLECTIONS.students,
                 snap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)),
-                pendingOpsRef.current,
+                getEffectivePendingOps(),
                 normalizeStudent
               );
               setStudents(list);
@@ -536,7 +577,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const list = applyPendingOpsToCollection(
                 COLLECTIONS.banks,
                 snap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)),
-                pendingOpsRef.current,
+                getEffectivePendingOps(),
                 normalizeBank
               );
               setBanks(list);
@@ -550,7 +591,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const list = applyPendingOpsToCollection(
                 COLLECTIONS.schedules,
                 snap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)),
-                pendingOpsRef.current,
+                getEffectivePendingOps(),
                 normalizeSchedule
               );
               setSchedules(list);
@@ -567,7 +608,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               const list = applyPendingOpsToCollection(
                 COLLECTIONS.sessions,
                 snap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)),
-                pendingOpsRef.current,
+                getEffectivePendingOps(),
                 normalizeSession
               );
               setSessions(list);
@@ -583,7 +624,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 snap.docs.map((d) =>
                   normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id)
                 ),
-                pendingOpsRef.current,
+                getEffectivePendingOps(),
                 normalizeStudentFeedback
               ).sort((a, b) => b.updatedAt - a.updatedAt);
               setFeedbacks(list);
@@ -684,7 +725,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         };
       }
     },
-    [clearListeners, notifyBroadcast, seedFirestoreIfEmpty]
+    [clearListeners, getEffectivePendingOps, notifyBroadcast, seedFirestoreIfEmpty]
   );
 
   const flushPendingOps = useCallback(async (): Promise<boolean> => {
@@ -709,8 +750,27 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           } catch (mergeErr) {
             const errCode = (mergeErr as { code?: string })?.code;
             if (errCode === 'not-found') {
-              // Never resurrect deleted exam sessions from partial merges
-              if (op.colName !== COLLECTIONS.sessions) {
+              if (op.colName === COLLECTIONS.sessions) {
+                const isDeleted =
+                  deletedSessionIdsRef.current.has(op.id) ||
+                  queue.some(
+                    (qOp) =>
+                      qOp.colName === COLLECTIONS.sessions &&
+                      qOp.id === op.id &&
+                      qOp.type === 'delete'
+                  );
+                const fullSession = !isDeleted
+                  ? stateRef.current.sessions.find((s) => s.id === op.id)
+                  : undefined;
+                if (fullSession) {
+                  const healed = stripUndefinedDeep({
+                    ...fullSession,
+                    ...cleaned,
+                  }) as Record<string, unknown>;
+                  await withTimeout(setDoc(doc(db, op.colName, op.id), healed), 4500, 'setDoc(heal)');
+                  remoteConfirmedSessionIdsRef.current.add(op.id);
+                }
+              } else {
                 await withTimeout(
                   setDoc(doc(db, op.colName, op.id), cleaned, { merge: true }),
                   4500,
@@ -796,7 +856,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         applyPendingOpsToCollection(
           COLLECTIONS.users,
           uRes.value.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id)),
-          pendingOpsRef.current,
+          getEffectivePendingOps(),
           normalizeUser
         )
       );
@@ -806,7 +866,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         applyPendingOpsToCollection(
           COLLECTIONS.subjects,
           sRes.value.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)),
-          pendingOpsRef.current,
+          getEffectivePendingOps(),
           normalizeSubject
         )
       );
@@ -816,7 +876,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         applyPendingOpsToCollection(
           COLLECTIONS.classes,
           cRes.value.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)),
-          pendingOpsRef.current,
+          getEffectivePendingOps(),
           normalizeClass
         )
       );
@@ -826,7 +886,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         applyPendingOpsToCollection(
           COLLECTIONS.students,
           stRes.value.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)),
-          pendingOpsRef.current,
+          getEffectivePendingOps(),
           normalizeStudent
         )
       );
@@ -836,7 +896,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         applyPendingOpsToCollection(
           COLLECTIONS.banks,
           bRes.value.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)),
-          pendingOpsRef.current,
+          getEffectivePendingOps(),
           normalizeBank
         )
       );
@@ -846,7 +906,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         applyPendingOpsToCollection(
           COLLECTIONS.schedules,
           schRes.value.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)),
-          pendingOpsRef.current,
+          getEffectivePendingOps(),
           normalizeSchedule
         )
       );
@@ -859,7 +919,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         applyPendingOpsToCollection(
           COLLECTIONS.sessions,
           sesRes.value.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)),
-          pendingOpsRef.current,
+          getEffectivePendingOps(),
           normalizeSession
         )
       );
@@ -871,7 +931,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           fbRes.value.docs.map((d) =>
             normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id)
           ),
-          pendingOpsRef.current,
+          getEffectivePendingOps(),
           normalizeStudentFeedback
         ).sort((a, b) => b.updatedAt - a.updatedAt)
       );
@@ -907,7 +967,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     }
     setDbStatus((prev) => ({ ...prev, lastCheckedAt: Date.now(), syncVersion: prev.syncVersion + 1 }));
-  }, [connectToDatabase, firebaseConfig, flushPendingOps]);
+  }, [connectToDatabase, firebaseConfig, flushPendingOps, getEffectivePendingOps]);
 
   useEffect(() => {
     void connectToDatabase(firebaseConfig).then((res) => {
@@ -1033,6 +1093,21 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const cleaned = stripUndefinedDeep(data) as Record<string, unknown>;
       const db = firestoreRef.current;
       if (db) {
+        const flightKey = `${colName}::${id}`;
+        const existingFlight = inFlightOpsRef.current.get(flightKey)?.op;
+        const incomingOp: PendingWriteOp = {
+          type: merge ? 'merge' : 'set',
+          colName,
+          id,
+          data: cleaned,
+          updatedAt: Date.now(),
+        };
+        const coalescedFlight = existingFlight
+          ? enqueueCoalescedPendingOp([existingFlight], incomingOp)[0]
+          : incomingOp;
+        const flightToken = Symbol();
+        inFlightOpsRef.current.set(flightKey, { op: coalescedFlight, token: flightToken });
+
         try {
           if (merge) {
             try {
@@ -1040,15 +1115,32 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             } catch (mergeErr) {
               const errCode = (mergeErr as { code?: string })?.code;
               if (errCode === 'not-found') {
-                // Never recreate deleted exam sessions from partial heartbeat/progress merges
                 if (colName === COLLECTIONS.sessions) {
-                  return false;
+                  const isExplicitlyDeleted =
+                    deletedSessionIdsRef.current.has(id) ||
+                    pendingOpsRef.current.some(
+                      (op) => op.colName === COLLECTIONS.sessions && op.id === id && op.type === 'delete'
+                    );
+                  const fullSession = !isExplicitlyDeleted
+                    ? stateRef.current.sessions.find((s) => s.id === id)
+                    : undefined;
+                  if (fullSession) {
+                    const healed = stripUndefinedDeep({
+                      ...fullSession,
+                      ...cleaned,
+                    }) as Record<string, unknown>;
+                    await withTimeout(setDoc(doc(db, colName, id), healed), 4500, 'setDoc(heal)');
+                    remoteConfirmedSessionIdsRef.current.add(id);
+                  } else {
+                    return false;
+                  }
+                } else {
+                  await withTimeout(
+                    setDoc(doc(db, colName, id), cleaned, { merge: true }),
+                    4500,
+                    'setDoc(merge)'
+                  );
                 }
-                await withTimeout(
-                  setDoc(doc(db, colName, id), cleaned, { merge: true }),
-                  4500,
-                  'setDoc(merge)'
-                );
               } else {
                 throw mergeErr;
               }
@@ -1066,13 +1158,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }));
           return true;
         } catch {
-          queuePendingOp({
-            type: merge ? 'merge' : 'set',
-            colName,
-            id,
-            data: cleaned,
-          });
+          queuePendingOp(incomingOp);
           return false;
+        } finally {
+          if (inFlightOpsRef.current.get(flightKey)?.token === flightToken) {
+            inFlightOpsRef.current.delete(flightKey);
+          }
         }
       }
 
@@ -1094,9 +1185,16 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       notifyBroadcast();
       if (colName === COLLECTIONS.sessions) {
         remoteConfirmedSessionIdsRef.current.delete(id);
+        deletedSessionIdsRef.current.add(id);
       }
       const db = firestoreRef.current;
       if (db) {
+        const flightKey = `${colName}::${id}`;
+        const flightToken = Symbol();
+        inFlightOpsRef.current.set(flightKey, {
+          op: { type: 'delete', colName, id, updatedAt: Date.now() },
+          token: flightToken,
+        });
         try {
           await withTimeout(deleteDoc(doc(db, colName, id)), 4500, 'deleteDoc');
           setDbStatus((prev) => ({
@@ -1106,6 +1204,10 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }));
         } catch {
           queuePendingOp({ type: 'delete', colName, id });
+        } finally {
+          if (inFlightOpsRef.current.get(flightKey)?.token === flightToken) {
+            inFlightOpsRef.current.delete(flightKey);
+          }
         }
       } else if (!isLocalForced()) {
         queuePendingOp({ type: 'delete', colName, id });
@@ -1427,6 +1529,7 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     async (session: ExamSession): Promise<boolean> => {
       const prev = stateRef.current.sessions;
       const existing = prev.find((x) => x.id === session.id);
+      deletedSessionIdsRef.current.delete(session.id);
       if (!existing && session.status === 'Mengerjakan') {
         remoteConfirmedSessionIdsRef.current.delete(session.id);
       }
@@ -1479,6 +1582,17 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const prev = stateRef.current.sessions;
       const target = prev.find((x) => x.id === id);
       if (!canApplySessionPatch(target, partial)) {
+        return false;
+      }
+      const schedule = stateRef.current.schedules.find((sch) => sch.id === target?.scheduleId);
+      if (
+        target &&
+        target.status === 'Mengerjakan' &&
+        schedule &&
+        (schedule.status === 'Dihentikan' || schedule.status === 'Selesai') &&
+        partial.status !== 'Selesai' &&
+        partial.status !== 'Dikeluarkan'
+      ) {
         return false;
       }
 

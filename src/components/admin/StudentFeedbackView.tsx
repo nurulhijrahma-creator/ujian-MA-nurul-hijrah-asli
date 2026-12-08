@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCheck,
   Download,
@@ -22,7 +22,9 @@ import {
   getTeacherSubjectLabel,
   getTeacherSubjects,
 } from '../../utils/teacherScope';
+import { paginateItems } from '../../utils/syncOptimization';
 import type { StudentFeedback, UserAccount } from '../../types';
+import { PaginationBar } from '../common/PaginationBar';
 import { StatusBadge } from '../common/StatusBadge';
 
 interface StudentFeedbackViewProps {
@@ -57,6 +59,7 @@ export const StudentFeedbackView: React.FC<StudentFeedbackViewProps> = ({ curren
   const [filterMapel, setFilterMapel] = useState('');
   const [filterKategori, setFilterKategori] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'unread' | 'read' | 'replied'>('all');
+  const [page, setPage] = useState(1);
   const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
   const [replyError, setReplyError] = useState<string | null>(null);
@@ -80,6 +83,15 @@ export const StudentFeedbackView: React.FC<StudentFeedbackViewProps> = ({ curren
       return true;
     });
   }, [currentUser.role, filterKategori, filterMapel, filterStatus, scopedFeedbacks, searchQuery]);
+
+  const paginatedFeedbacks = useMemo(
+    () => paginateItems(filteredFeedbacks, page, 15),
+    [filteredFeedbacks, page]
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [filterKategori, filterMapel, filterStatus, searchQuery]);
 
   const openReplyBox = (fb: StudentFeedback) => {
     setReplyTargetId(fb.id);
@@ -284,10 +296,11 @@ export const StudentFeedbackView: React.FC<StudentFeedbackViewProps> = ({ curren
             </p>
           </div>
         ) : (
-          <div className="space-y-3.5">
-            {filteredFeedbacks.map((fb) => {
-              const unread = isFeedbackUnreadForRole(fb, currentUser.role);
-              const isReplying = replyTargetId === fb.id;
+          <>
+            <div className="space-y-3.5">
+              {paginatedFeedbacks.items.map((fb) => {
+                const unread = isFeedbackUnreadForRole(fb, currentUser.role);
+                const isReplying = replyTargetId === fb.id;
               return (
                 <article
                   key={fb.id}
@@ -496,7 +509,18 @@ export const StudentFeedbackView: React.FC<StudentFeedbackViewProps> = ({ curren
                 </article>
               );
             })}
-          </div>
+            </div>
+            <PaginationBar
+              page={paginatedFeedbacks.page}
+              totalPages={paginatedFeedbacks.totalPages}
+              totalItems={paginatedFeedbacks.totalItems}
+              startIndex={paginatedFeedbacks.startIndex}
+              endIndex={paginatedFeedbacks.endIndex}
+              itemLabel="masukan siswa"
+              onPageChange={setPage}
+              testIdPrefix="feedback-pagination"
+            />
+          </>
         )}
       </section>
     </div>

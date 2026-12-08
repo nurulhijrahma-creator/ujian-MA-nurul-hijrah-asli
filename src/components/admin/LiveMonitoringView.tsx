@@ -8,6 +8,7 @@ import {
   Megaphone,
   Printer,
   RotateCcw,
+  Search,
   Send,
   StopCircle,
   Trash2,
@@ -33,7 +34,9 @@ import {
   getTeacherSubjectLabel,
 } from '../../utils/teacherScope';
 import { deduplicateSessions } from '../../utils/sessionLifecycle';
+import { paginateItems, selectActivePeerSessionIds } from '../../utils/syncOptimization';
 import type { ExamSession, UserAccount } from '../../types';
+import { PaginationBar } from '../common/PaginationBar';
 import { StatusBadge } from '../common/StatusBadge';
 
 interface LiveMonitoringViewProps {
@@ -79,6 +82,9 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
   );
 
   const [filterScheduleId, setFilterScheduleId] = useState('');
+  const [filterStatus, setFilterStatus] = useState<'' | ExamSession['status']>('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
   const [cleanupMsg, setCleanupMsg] = useState('');
   const [warningModal, setWarningModal] = useState<
     { mode: 'single'; session: ExamSession } | { mode: 'all' } | null
@@ -89,14 +95,37 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
   const [liveStreams, setLiveStreams] = useState<Record<string, MediaStream>>({});
   const peersRef = useRef<Record<string, RTCPeerConnection>>({});
 
-  const visibleSessions = useMemo(
-    () => scopedSessions.filter((s) => !filterScheduleId || s.scheduleId === filterScheduleId),
-    [filterScheduleId, scopedSessions]
-  );
+  const visibleSessions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return scopedSessions.filter((s) => {
+      if (filterScheduleId && s.scheduleId !== filterScheduleId) return false;
+      if (filterStatus && s.status !== filterStatus) return false;
+      if (q) {
+        const hay = `${s.namaSiswa} ${s.noPeserta} ${s.kelasNama} ${s.mapelNama}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [filterScheduleId, filterStatus, scopedSessions, searchQuery]);
+
+  const paginatedSessions = useMemo(() => paginateItems(visibleSessions, page, 24), [page, visibleSessions]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [filterScheduleId, filterStatus, searchQuery]);
+
   const activeVisibleSessions = useMemo(
     () => getActiveExamSessions(visibleSessions),
     [visibleSessions]
   );
+
+  const activePeerTargetIds = useMemo(() => {
+    const offeredIds = webrtcSignals
+      .filter((sig) => sig.offer && activeScopedSessionIds.has(sig.sessionId))
+      .map((sig) => sig.sessionId);
+    const pageSessionIds = paginatedSessions.items.map((s) => s.id);
+    return new Set(selectActivePeerSessionIds(pageSessionIds, offeredIds, 12));
+  }, [activeScopedSessionIds, paginatedSessions.items, webrtcSignals]);
 
   const selectedScheduleLabel = useMemo(
     () =>
@@ -112,11 +141,12 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
     [selectedScheduleLabel, visibleSessions]
   );
 
-  // Connect WebRTC P2P viewer for active student offers and prune closed/finished peers
+  // Connect WebRTC P2P viewer strictly for up to 12 active peers on the visible page
   useEffect(() => {
+    const iceTimers: Array<ReturnType<typeof setTimeout>> = [];
     let streamsChanged = false;
     for (const existingSid of Object.keys(peersRef.current)) {
-      if (!activeScopedSessionIds.has(existingSid)) {
+      if (!activePeerTargetIds.has(existingSid)) {
         try {
           peersRef.current[existingSid].close();
         } catch {
@@ -130,16 +160,18 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
       setLiveStreams((prev) => {
         const next: Record<string, MediaStream> = {};
         for (const [sid, stream] of Object.entries(prev)) {
-          if (activeScopedSessionIds.has(sid)) next[sid] = stream;
+          if (activePeerTargetIds.has(sid)) next[sid] = stream;
         }
         return next;
       });
     }
 
+    let cancelled = false;
     const connectPeers = async () => {
       for (const sig of webrtcSignals) {
         if (
-          !activeScopedSessionIds.has(sig.sessionId) ||
+          cancelled ||
+          !activePeerTargetIds.has(sig.sessionId) ||
           !sig.offer ||
           peersRef.current[sig.sessionId] ||
           typeof RTCPeerConnection === 'undefined'
@@ -162,6 +194,7 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
           sdpMid: string | null;
           sdpMLineIndex: number | null;
         }> = [];
+        let iceFlushTimer: ReturnType<typeof setTimeout> | null = null;
         pc.onicecandidate = (ev) => {
           if (ev.candidate) {
             proctorCandidates.push({
@@ -169,14 +202,21 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
               sdpMid: ev.candidate.sdpMid,
               sdpMLineIndex: ev.candidate.sdpMLineIndex,
             });
-            void upsertWebRtcSignal({
-              ...sig,
-              answer: pc.localDescription
-                ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
-                : sig.answer,
-              proctorCandidates,
-              updatedAt: Date.now(),
-            });
+            if (!iceFlushTimer) {
+              iceFlushTimer = setTimeout(() => {
+                iceFlushTimer = null;
+                if (cancelled) return;
+                void upsertWebRtcSignal({
+                  ...sig,
+                  answer: pc.localDescription
+                    ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+                    : sig.answer,
+                  proctorCandidates: [...proctorCandidates],
+                  updatedAt: Date.now(),
+                });
+              }, 350);
+              iceTimers.push(iceFlushTimer);
+            }
           }
         };
 
@@ -190,7 +230,7 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
           await upsertWebRtcSignal({
             ...sig,
             answer: { type: answer.type, sdp: answer.sdp ?? '' },
-            proctorCandidates,
+            proctorCandidates: [...proctorCandidates],
             updatedAt: Date.now(),
           });
         } catch {
@@ -199,7 +239,12 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
       }
     };
     void connectPeers();
-  }, [activeScopedSessionIds, upsertWebRtcSignal, webrtcSignals]);
+
+    return () => {
+      cancelled = true;
+      iceTimers.forEach((t) => clearTimeout(t));
+    };
+  }, [activePeerTargetIds, upsertWebRtcSignal, webrtcSignals]);
 
   useEffect(() => {
     const peers = peersRef.current;
@@ -212,27 +257,40 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
     const sch = schedules.find((x) => x.id === s.scheduleId);
     const bank = sch ? banks.find((b) => b.id === sch.bankId) : undefined;
     const scores = resolveSessionScore(s, bank);
-    await patchSession(s.id, {
-      status: 'Selesai',
-      finishedAt: Date.now(),
-      answers: s.answers,
-      questionOrder: s.questionOrder,
-      optionOrders: s.optionOrders,
-      totalQuestions: s.totalQuestions,
-      skorManual: s.skorManual,
-      answeredCount: scores.answeredCount,
-      skorOtomatis: scores.skorOtomatis,
-      nilaiAkhir: scores.nilaiAkhir,
-      perluKoreksiEsai: scores.perluKoreksiEsai,
-      cameraActive: false,
-      lastHeartbeat: Date.now(),
-    });
+    await patchSession(
+      s.id,
+      {
+        status: 'Selesai',
+        finishedAt: Date.now(),
+        answers: s.answers,
+        questionOrder: s.questionOrder,
+        optionOrders: s.optionOrders,
+        totalQuestions: s.totalQuestions,
+        skorManual: s.skorManual,
+        answeredCount: scores.answeredCount,
+        skorOtomatis: scores.skorOtomatis,
+        nilaiAkhir: scores.nilaiAkhir,
+        perluKoreksiEsai: scores.perluKoreksiEsai,
+        cameraActive: false,
+        lastHeartbeat: Date.now(),
+      },
+      {
+        broadcastSummary: `Ujian "${s.namaSiswa}" diselesaikan oleh pengawas (Nilai: ${scores.nilaiAkhir})`,
+      }
+    );
   };
 
   const handleAddTime = async (s: ExamSession, mins = 10) => {
-    await patchSession(s.id, {
-      extraMinutes: (s.extraMinutes || 0) + mins,
-    });
+    const nextExtra = (s.extraMinutes || 0) + mins;
+    await patchSession(
+      s.id,
+      {
+        extraMinutes: nextExtra,
+      },
+      {
+        broadcastSummary: `Waktu tambahan +${nextExtra} menit untuk "${s.namaSiswa}"`,
+      }
+    );
   };
 
   const handleResetLogin = async (s: ExamSession) => {
@@ -334,12 +392,27 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
 
       {/* Controls & Storage Governance Bar */}
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5 flex flex-wrap items-center justify-between gap-4 no-print">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 flex-1">
+          <div className="relative min-w-[200px] flex-1 max-w-xs">
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              data-testid="monitoring-search-input"
+              aria-label="Cari peserta monitoring"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cari nama, no. peserta, atau kelas..."
+              className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-xs sm:text-sm focus:border-[#047857] focus:outline-none"
+            />
+          </div>
           <select
             aria-label="Filter jadwal ujian"
             value={filterScheduleId}
             onChange={(e) => setFilterScheduleId(e.target.value)}
-            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm"
           >
             <option value="">{isGuru ? 'Semua Jadwal Mapel Saya' : 'Semua Jadwal Ujian'}</option>
             {scopedSchedules.map((sch) => (
@@ -348,8 +421,20 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
               </option>
             ))}
           </select>
+          <select
+            aria-label="Filter status peserta"
+            data-testid="monitoring-status-filter"
+            value={filterStatus}
+            onChange={(e) => setFilterStatus(e.target.value as '' | ExamSession['status'])}
+            className="rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm"
+          >
+            <option value="">Semua Status</option>
+            <option value="Mengerjakan">Mengerjakan</option>
+            <option value="Selesai">Selesai</option>
+            <option value="Dikeluarkan">Dikeluarkan</option>
+          </select>
           <span className="text-xs text-slate-600 tabular-nums">
-            Total media tersimpan: <strong>{scopedSurveillance.length} file</strong> ({totalStorageKb} KB)
+            Media tersimpan: <strong>{scopedSurveillance.length} file</strong> ({totalStorageKb} KB)
           </span>
         </div>
 
@@ -426,7 +511,7 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {visibleSessions.map((s) => {
+                {paginatedSessions.items.map((s) => {
                   const warningSummary = summarizeWarningStatus(s.proctorWarnings);
                   return (
                     <tr key={s.id} data-testid={`monitoring-row-${s.id}`} className="hover:bg-slate-50 align-top">
@@ -554,17 +639,33 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
                 })}
               </tbody>
             </table>
+            <PaginationBar
+              page={paginatedSessions.page}
+              totalPages={paginatedSessions.totalPages}
+              totalItems={paginatedSessions.totalItems}
+              startIndex={paginatedSessions.startIndex}
+              endIndex={paginatedSessions.endIndex}
+              itemLabel="peserta"
+              onPageChange={setPage}
+              testIdPrefix="monitoring-pagination"
+            />
           </div>
         )}
       </section>
 
       {/* Camera Grid (WebRTC Live P2P + Compressed Snapshots) */}
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5 no-print">
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
             <Video className="h-4 w-4 text-emerald-700" aria-hidden="true" />
-            <span>Grid Kamera Wajah Siswa (WebRTC Live &amp; Snapshot Terkompresi)</span>
+            <span>Grid Kamera Wajah Siswa (Halaman Aktif · Maks 12 Live WebRTC)</span>
           </h2>
+          {paginatedSessions.totalPages > 1 && (
+            <span className="text-xs text-slate-500 tabular-nums">
+              Menampilkan peserta {paginatedSessions.startIndex + 1}–{paginatedSessions.endIndex} dari{' '}
+              {paginatedSessions.totalItems}
+            </span>
+          )}
         </div>
 
         {visibleSessions.length === 0 && scopedSurveillance.length === 0 ? (
@@ -572,40 +673,53 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
             Kamera siswa akan muncul di sini saat jadwal dengan mode kamera aktif berlangsung.
           </p>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {visibleSessions.map((s) => {
-              const stream = liveStreams[s.id];
-              return (
-                <div key={s.id} className="rounded-xl border border-slate-200 overflow-hidden bg-slate-900">
-                  <div className="aspect-video bg-slate-950 flex items-center justify-center relative">
-                    {stream ? (
-                      <LiveVideoStream stream={stream} />
-                    ) : s.lastSnapshotUrl ? (
-                      <img
-                        src={s.lastSnapshotUrl}
-                        alt={`Snapshot ${s.namaSiswa}`}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="text-center text-xs text-slate-400 p-3">
-                        <Camera className="h-6 w-6 mx-auto mb-1 opacity-60" />
-                        <span>Menunggu kamera siswa</span>
-                      </div>
-                    )}
-                    <span className="absolute top-2 left-2 rounded bg-black/70 px-2 py-0.5 text-[11px] font-semibold text-white">
-                      {stream ? 'WebRTC Live P2P' : s.lastSnapshotUrl ? 'Snapshot JPEG' : 'Kamera Off'}
-                    </span>
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {paginatedSessions.items.map((s) => {
+                const stream = liveStreams[s.id];
+                return (
+                  <div key={s.id} className="rounded-xl border border-slate-200 overflow-hidden bg-slate-900">
+                    <div className="aspect-video bg-slate-950 flex items-center justify-center relative">
+                      {stream ? (
+                        <LiveVideoStream stream={stream} />
+                      ) : s.lastSnapshotUrl ? (
+                        <img
+                          src={s.lastSnapshotUrl}
+                          alt={`Snapshot ${s.namaSiswa}`}
+                          loading="lazy"
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="text-center text-xs text-slate-400 p-3">
+                          <Camera className="h-6 w-6 mx-auto mb-1 opacity-60" />
+                          <span>Menunggu kamera siswa</span>
+                        </div>
+                      )}
+                      <span className="absolute top-2 left-2 rounded bg-black/70 px-2 py-0.5 text-[11px] font-semibold text-white">
+                        {stream ? 'WebRTC Live P2P' : s.lastSnapshotUrl ? 'Snapshot JPEG' : 'Kamera Off'}
+                      </span>
+                    </div>
+                    <div className="bg-white p-3">
+                      <p className="text-xs font-bold text-slate-900 truncate">{s.namaSiswa}</p>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        {s.kelasNama} · {s.tabViolations} pelanggaran
+                      </p>
+                    </div>
                   </div>
-                  <div className="bg-white p-3">
-                    <p className="text-xs font-bold text-slate-900 truncate">{s.namaSiswa}</p>
-                    <p className="text-[11px] text-slate-500 truncate">
-                      {s.kelasNama} · {s.tabViolations} pelanggaran
-                    </p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+            <PaginationBar
+              page={paginatedSessions.page}
+              totalPages={paginatedSessions.totalPages}
+              totalItems={paginatedSessions.totalItems}
+              startIndex={paginatedSessions.startIndex}
+              endIndex={paginatedSessions.endIndex}
+              itemLabel="peserta"
+              onPageChange={setPage}
+              testIdPrefix="monitoring-camera-pagination"
+            />
+          </>
         )}
       </section>
 

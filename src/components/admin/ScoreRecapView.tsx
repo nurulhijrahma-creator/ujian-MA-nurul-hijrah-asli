@@ -7,6 +7,7 @@ import {
   MessageSquareText,
   Printer,
   RefreshCw,
+  Search,
   Send,
   X,
 } from 'lucide-react';
@@ -24,7 +25,9 @@ import {
   getTeacherSubjects,
 } from '../../utils/teacherScope';
 import { deduplicateSessions } from '../../utils/sessionLifecycle';
+import { paginateItems, runInChunks } from '../../utils/syncOptimization';
 import type { ExamSession, UserAccount } from '../../types';
+import { PaginationBar } from '../common/PaginationBar';
 import { RichContent } from '../common/RichContent';
 import { StatusBadge } from '../common/StatusBadge';
 
@@ -66,6 +69,8 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
   const [filterMapel, setFilterMapel] = useState('');
   const [filterKelas, setFilterKelas] = useState('');
   const [filterJadwal, setFilterJadwal] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
   const [gradingSession, setGradingSession] = useState<ExamSession | null>(null);
   const [manualScores, setManualScores] = useState<Record<string, number>>({});
   const [syncMessage, setSyncMessage] = useState('');
@@ -81,14 +86,23 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
   }, [feedbacks]);
 
   const finishedSessions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return scopedSessions.filter((s) => {
       if (s.status !== 'Selesai' && s.status !== 'Dikeluarkan') return false;
       if (filterMapel && s.mapelNama !== filterMapel) return false;
       if (filterKelas && s.kelasNama !== filterKelas) return false;
       if (filterJadwal && s.scheduleId !== filterJadwal) return false;
+      if (q) {
+        const hay = `${s.namaSiswa} ${s.noPeserta} ${s.kelasNama} ${s.mapelNama}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-  }, [filterJadwal, filterKelas, filterMapel, scopedSessions]);
+  }, [filterJadwal, filterKelas, filterMapel, scopedSessions, searchQuery]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [filterJadwal, filterKelas, filterMapel, searchQuery]);
 
   const resolvedRows = useMemo(() => {
     const scheduleMap = new Map(schedules.map((sch) => [sch.id, sch]));
@@ -106,12 +120,14 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
     });
   }, [banks, feedbackBySessionId, finishedSessions, schedules]);
 
+  const paginatedRows = useMemo(() => paginateItems(resolvedRows, page, 25), [page, resolvedRows]);
+
   const mismatchedCount = useMemo(
     () => resolvedRows.filter((r) => r.resolved.needsSyncUpdate).length,
     [resolvedRows]
   );
 
-  // Auto-reconcile any finished session whose stored nilaiAkhir/answeredCount lags behind submitted answers
+  // Auto-reconcile stale finished sessions in bounded chunks so mass submission never floods Firestore
   useEffect(() => {
     const candidates = resolvedRows.filter((row) => {
       if (!row.resolved.needsSyncUpdate) return false;
@@ -123,7 +139,10 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
     candidates.forEach((row) => {
       const key = `${row.session.id}:${row.resolved.nilaiAkhir}:${row.resolved.skorOtomatis}:${row.resolved.answeredCount}:${row.resolved.perluKoreksiEsai}`;
       syncedScoreKeysRef.current.add(key);
-      void patchSession(row.session.id, {
+    });
+
+    void runInChunks(candidates, 4, async (row) => {
+      await patchSession(row.session.id, {
         answeredCount: row.resolved.answeredCount,
         skorOtomatis: row.resolved.skorOtomatis,
         nilaiAkhir: row.resolved.nilaiAkhir,
@@ -136,18 +155,17 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
     setReconcilingAll(true);
     try {
       await flushPendingWrites();
+      const candidates = resolvedRows.filter((r) => r.resolved.needsSyncUpdate);
       let updatedCount = 0;
-      for (const row of resolvedRows) {
-        if (row.resolved.needsSyncUpdate) {
-          await patchSession(row.session.id, {
-            answeredCount: row.resolved.answeredCount,
-            skorOtomatis: row.resolved.skorOtomatis,
-            nilaiAkhir: row.resolved.nilaiAkhir,
-            perluKoreksiEsai: row.resolved.perluKoreksiEsai,
-          });
-          updatedCount++;
-        }
-      }
+      await runInChunks(candidates, 4, async (row) => {
+        await patchSession(row.session.id, {
+          answeredCount: row.resolved.answeredCount,
+          skorOtomatis: row.resolved.skorOtomatis,
+          nilaiAkhir: row.resolved.nilaiAkhir,
+          perluKoreksiEsai: row.resolved.perluKoreksiEsai,
+        });
+        updatedCount++;
+      });
       setSyncMessage(
         updatedCount > 0
           ? `Berhasil menyelaraskan dan menyimpan ulang ${updatedCount} nilai siswa ke server.`
@@ -176,13 +194,19 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
       manualScores
     );
 
-    await patchSession(gradingSession.id, {
-      skorManual: manualScores,
-      answeredCount: scores.answeredCount,
-      skorOtomatis: scores.skorOtomatis,
-      nilaiAkhir: scores.nilaiAkhir,
-      perluKoreksiEsai: scores.perluKoreksiEsai,
-    });
+    await patchSession(
+      gradingSession.id,
+      {
+        skorManual: manualScores,
+        answeredCount: scores.answeredCount,
+        skorOtomatis: scores.skorOtomatis,
+        nilaiAkhir: scores.nilaiAkhir,
+        perluKoreksiEsai: scores.perluKoreksiEsai,
+      },
+      {
+        broadcastSummary: `Nilai esai "${gradingSession.namaSiswa}" (${gradingSession.mapelNama}) diperbarui: ${scores.nilaiAkhir}`,
+      }
+    );
     setGradingSession(null);
   };
 
@@ -259,7 +283,22 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
 
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
         <div className="flex flex-wrap items-center justify-between gap-3 no-print">
-          <div className="flex flex-wrap gap-2.5">
+          <div className="flex flex-wrap gap-2.5 flex-1">
+            <div className="relative min-w-[190px] flex-1 max-w-xs">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                data-testid="score-recap-search-input"
+                aria-label="Cari siswa atau no. peserta"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cari nama atau no. peserta..."
+                className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-xs sm:text-sm focus:border-[#047857] focus:outline-none"
+              />
+            </div>
             <select
               aria-label="Filter Mata Pelajaran"
               value={filterMapel}
@@ -389,7 +428,7 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
                   </td>
                 </tr>
               ) : (
-                resolvedRows.map(({ session: s, kkm, resolved, feedback }) => {
+                paginatedRows.items.map(({ session: s, kkm, resolved, feedback }) => {
                   const tuntas = resolved.nilaiAkhir >= kkm;
                   return (
                     <tr
@@ -457,6 +496,16 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          page={paginatedRows.page}
+          totalPages={paginatedRows.totalPages}
+          totalItems={paginatedRows.totalItems}
+          startIndex={paginatedRows.startIndex}
+          endIndex={paginatedRows.endIndex}
+          itemLabel="nilai siswa"
+          onPageChange={setPage}
+          testIdPrefix="score-recap-pagination"
+        />
       </section>
 
       {gradingSession && (

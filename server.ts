@@ -2,6 +2,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -16,7 +17,8 @@ const STREAM_IDLE_TIMEOUT_MS = 28_000;
 const STREAM_TOTAL_TIMEOUT_MS = 52_000;
 const SHORT_COOLDOWN_MS = 25_000;
 const MAX_DAILY_COOLDOWN_MS = 12 * 3600_000;
-const MAX_CONCURRENT_AI_CALLS = 2;
+const MAX_CONCURRENT_AI_CALLS = 4;
+const MAX_PENDING_AI_QUEUE = 24;
 
 type RequestedQuestionMode =
   | 'PG'
@@ -61,12 +63,37 @@ let cachedKeySignature = '';
 const modelCooldowns = new Map<string, ModelCooldownEntry>();
 
 let activeAiCalls = 0;
-const pendingAiQueue: Array<() => void> = [];
+const pendingAiQueue: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
-async function runWithConcurrencyLimit<T>(task: () => Promise<T>): Promise<T> {
+async function runWithConcurrencyLimit<T>(
+  task: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    throw new Error('Permintaan dibatalkan oleh klien.');
+  }
   if (activeAiCalls >= MAX_CONCURRENT_AI_CALLS) {
-    await new Promise<void>((resolve) => {
-      pendingAiQueue.push(resolve);
+    if (pendingAiQueue.length >= MAX_PENDING_AI_QUEUE) {
+      throw new Error('Antrean server AI penuh sementara. Silakan coba lagi dalam beberapa detik.');
+    }
+    await new Promise<void>((resolve, reject) => {
+      const entry = {
+        resolve: () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        reject: (err: Error) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      };
+      const onAbort = () => {
+        const idx = pendingAiQueue.indexOf(entry);
+        if (idx >= 0) pendingAiQueue.splice(idx, 1);
+        reject(new Error('Permintaan dibatalkan oleh klien.'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      pendingAiQueue.push(entry);
     });
   }
   activeAiCalls += 1;
@@ -75,7 +102,7 @@ async function runWithConcurrencyLimit<T>(task: () => Promise<T>): Promise<T> {
   } finally {
     activeAiCalls = Math.max(0, activeAiCalls - 1);
     const next = pendingAiQueue.shift();
-    if (next) next();
+    if (next) next.resolve();
   }
 }
 
@@ -501,12 +528,25 @@ async function generateStreamingWithIdleTimeout(
   spec: AttemptSpec,
   contents: string,
   systemInstruction: string,
-  schema: Schema
+  schema: Schema,
+  externalSignal?: AbortSignal
 ): Promise<string> {
   const abortController = new AbortController();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let totalTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOutReason: string | null = null;
+
+  const onExternalAbort = () => {
+    timedOutReason = 'Permintaan dibatalkan oleh klien.';
+    abortController.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
 
   const resetIdleTimer = () => {
     if (idleTimer) clearTimeout(idleTimer);
@@ -550,6 +590,7 @@ async function generateStreamingWithIdleTimeout(
     }
     throw err;
   } finally {
+    externalSignal?.removeEventListener('abort', onExternalAbort);
     if (idleTimer) clearTimeout(idleTimer);
     if (totalTimer) clearTimeout(totalTimer);
   }
@@ -559,7 +600,8 @@ async function generateWithCascade(
   ai: GoogleGenAI,
   body: GenerateBatchBody,
   batchCount: number,
-  onAttempt?: (model: string) => void
+  onAttempt?: (model: string) => void,
+  externalSignal?: AbortSignal
 ): Promise<{ questions: unknown[]; modelUsed: string }> {
   const systemInstruction = buildServerSystemInstruction(body);
   const contents = buildServerUserPrompt(body, batchCount);
@@ -580,6 +622,9 @@ async function generateWithCascade(
   const dailyExhaustedInRun = new Set<string>();
 
   for (let i = 0; i < schedule.length; i++) {
+    if (externalSignal?.aborted) {
+      throw new Error('Permintaan dibatalkan oleh klien.');
+    }
     const spec = schedule[i];
     if (dailyExhaustedInRun.has(spec.model)) {
       continue;
@@ -587,6 +632,10 @@ async function generateWithCascade(
 
     if (spec.delayBeforeMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, spec.delayBeforeMs));
+    }
+
+    if (externalSignal?.aborted) {
+      throw new Error('Permintaan dibatalkan oleh klien.');
     }
 
     onAttempt?.(spec.model);
@@ -597,7 +646,8 @@ async function generateWithCascade(
         spec,
         contents,
         systemInstruction,
-        schema
+        schema,
+        externalSignal
       );
 
       if (!text) {
@@ -613,6 +663,7 @@ async function generateWithCascade(
       return { questions: items, modelUsed: spec.model };
     } catch (err) {
       lastError = err;
+      if (externalSignal?.aborted) break;
       const rateInfo = extractRateLimitInfo(err);
       if (rateInfo.isRateLimit) {
         modelCooldowns.set(spec.model, {
@@ -646,8 +697,19 @@ async function generateWithCascade(
   throw lastError;
 }
 
+const COMPRESSIBLE_EXT_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+};
+
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '4mb' }));
 
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
@@ -673,6 +735,7 @@ async function startServer() {
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       maxPerBatch: MAX_BATCH_COUNT,
       activeCalls: activeAiCalls,
+      queuedCalls: pendingAiQueue.length,
       primaryCoolingDown: Boolean(pCool),
       models: {
         [PRIMARY_MODEL]: {
@@ -711,6 +774,14 @@ async function startServer() {
       Math.min(MAX_BATCH_COUNT, Math.round(Number(body.count) || 5))
     );
     const useNdjsonKeepalive = Boolean(body.streamKeepalive);
+    const clientAbort = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        clientAbort.abort();
+      }
+    };
+    req.on('aborted', onClientClose);
+    res.on('close', onClientClose);
 
     if (useNdjsonKeepalive) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -730,11 +801,19 @@ async function startServer() {
       }, 3000);
 
       try {
-        const { questions, modelUsed } = await runWithConcurrencyLimit(() =>
-          generateWithCascade(ai, body, requestedCount, (m) => {
-            currentModel = m;
-            writeLine({ type: 'progress', model: m });
-          })
+        const { questions, modelUsed } = await runWithConcurrencyLimit(
+          () =>
+            generateWithCascade(
+              ai,
+              body,
+              requestedCount,
+              (m) => {
+                currentModel = m;
+                writeLine({ type: 'progress', model: m });
+              },
+              clientAbort.signal
+            ),
+          clientAbort.signal
         );
         clearInterval(keepaliveTimer);
         writeLine({
@@ -743,7 +822,7 @@ async function startServer() {
           count: questions.length,
           questions,
         });
-        res.end();
+        if (!res.writableEnded) res.end();
       } catch (err) {
         clearInterval(keepaliveTimer);
         const allDaily = Boolean((err as { allDailyExhausted?: boolean })?.allDailyExhausted);
@@ -754,21 +833,25 @@ async function startServer() {
           quotaExhausted: Boolean(quotaExhausted),
           error: message,
         });
-        res.end();
+        if (!res.writableEnded) res.end();
       }
       return;
     }
 
     try {
-      const { questions, modelUsed } = await runWithConcurrencyLimit(() =>
-        generateWithCascade(ai, body, requestedCount)
+      const { questions, modelUsed } = await runWithConcurrencyLimit(
+        () => generateWithCascade(ai, body, requestedCount, undefined, clientAbort.signal),
+        clientAbort.signal
       );
-      res.json({
-        model: modelUsed,
-        count: questions.length,
-        questions,
-      });
+      if (!res.writableEnded) {
+        res.json({
+          model: modelUsed,
+          count: questions.length,
+          questions,
+        });
+      }
     } catch (err) {
+      if (res.writableEnded) return;
       const allDaily = Boolean((err as { allDailyExhausted?: boolean })?.allDailyExhausted);
       const { status, message, quotaExhausted } = classifyGeminiError(err, allDaily);
       res.status(status).json({ error: message, quotaExhausted: Boolean(quotaExhausted) });
@@ -793,8 +876,78 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else if (fs.existsSync(distIndex)) {
-    app.use(express.static(distDir));
+    const gzipCache = new Map<string, Buffer>();
+
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      const reqPath = req.path === '/' ? '/index.html' : req.path;
+      const ext = path.extname(reqPath).toLowerCase();
+      const mime = COMPRESSIBLE_EXT_MIME[ext];
+      const acceptEncoding = req.headers['accept-encoding'] || '';
+      if (!mime || !/\bgzip\b/i.test(String(acceptEncoding))) {
+        next();
+        return;
+      }
+
+      const safeRel = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, '');
+      const fullPath = path.join(distDir, safeRel);
+      if (!fullPath.startsWith(distDir) || !fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+        next();
+        return;
+      }
+
+      const isIndexOrSw =
+        reqPath === '/index.html' || reqPath.endsWith('/sw.js') || reqPath === '/registerSW.js';
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader(
+        'Cache-Control',
+        isIndexOrSw
+          ? 'no-cache, no-store, must-revalidate'
+          : reqPath.startsWith('/assets/')
+            ? 'public, max-age=31536000, immutable'
+            : 'public, max-age=3600'
+      );
+
+      let gz = gzipCache.get(fullPath);
+      if (!gz) {
+        const raw = fs.readFileSync(fullPath);
+        gz = zlib.gzipSync(raw, { level: 6 });
+        if (gzipCache.size < 120) {
+          gzipCache.set(fullPath, gz);
+        }
+      }
+      if (req.method === 'HEAD') {
+        res.status(200).end();
+      } else {
+        res.send(gz);
+      }
+    });
+
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const isHtmlOrSw =
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js');
+          res.setHeader(
+            'Cache-Control',
+            isHtmlOrSw
+              ? 'no-cache, no-store, must-revalidate'
+              : filePath.includes(`${path.sep}assets${path.sep}`)
+                ? 'public, max-age=31536000, immutable'
+                : 'public, max-age=3600'
+          );
+        },
+      })
+    );
     app.get('/{*splat}', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(distIndex);
     });
   }

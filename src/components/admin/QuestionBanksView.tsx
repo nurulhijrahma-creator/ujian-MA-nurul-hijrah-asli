@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookPlus,
   ImagePlus,
@@ -6,6 +6,7 @@ import {
   Pencil,
   Plus,
   Radio,
+  Search,
   Sparkles,
   Trash2,
   Wand2,
@@ -23,6 +24,7 @@ import {
   getTeacherSubjectLabel,
   getTeacherSubjects,
 } from '../../utils/teacherScope';
+import { paginateItems } from '../../utils/syncOptimization';
 import type {
   MatchingPair,
   OptionLetter,
@@ -31,6 +33,7 @@ import type {
   QuestionType,
   UserAccount,
 } from '../../types';
+import { PaginationBar } from '../common/PaginationBar';
 import { RichContent } from '../common/RichContent';
 import { StatusBadge } from '../common/StatusBadge';
 import { RichQuestionEditor } from './RichQuestionEditor';
@@ -64,6 +67,8 @@ const PRIMARY_TYPE_OPTIONS: Array<{ value: QuestionType; label: string; hint: st
 export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUser }) => {
   const { banks, subjects, globalBroadcast, upsertBank, deleteBank } = useCbtStore();
   const [selectedBankId, setSelectedBankId] = useState<string>('');
+  const [questionSearch, setQuestionSearch] = useState('');
+  const [questionPage, setQuestionPage] = useState(1);
   const [importerOpen, setImporterOpen] = useState(false);
   const [aiGeneratorOpen, setAiGeneratorOpen] = useState(false);
   const [aiPrefill, setAiPrefill] = useState<{
@@ -126,6 +131,35 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
 
   const activeBank =
     visibleBanks.find((b) => b.id === selectedBankId) ?? visibleBanks[0] ?? null;
+
+  useEffect(() => {
+    setQuestionSearch('');
+    setQuestionPage(1);
+  }, [activeBank?.id]);
+
+  useEffect(() => {
+    setQuestionPage(1);
+  }, [questionSearch]);
+
+  const indexedFilteredQuestions = useMemo(() => {
+    if (!activeBank) return [];
+    const q = questionSearch.trim().toLowerCase();
+    return activeBank.questions
+      .map((item, idx) => ({ item, originalIndex: idx }))
+      .filter(({ item }) => {
+        if (!q) return true;
+        return (
+          item.pertanyaan.toLowerCase().includes(q) ||
+          item.tipe.toLowerCase().includes(q) ||
+          (item.pembahasan ?? '').toLowerCase().includes(q)
+        );
+      });
+  }, [activeBank, questionSearch]);
+
+  const paginatedQuestions = useMemo(
+    () => paginateItems(indexedFilteredQuestions, questionPage, 20),
+    [indexedFilteredQuestions, questionPage]
+  );
 
   const activeBankSizeKb = useMemo(() => {
     if (!activeBank) return 0;
@@ -387,7 +421,12 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
 
     setSavingQuestion(true);
     try {
+      const wasAddingNew = !editingQuestionId;
       await upsertBank(updatedBank);
+      if (wasAddingNew) {
+        setQuestionSearch('');
+        setQuestionPage(Math.max(1, Math.ceil(updatedBank.questions.length / 20)));
+      }
       resetQuestionForm();
       setShowQuestionForm(false);
     } finally {
@@ -1027,6 +1066,29 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
               )}
 
               {/* Saved Questions List */}
+              {activeBank.questions.length > 8 && (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative flex-1 min-w-[200px] max-w-sm">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      data-testid="bank-question-search-input"
+                      aria-label="Cari butir soal"
+                      value={questionSearch}
+                      onChange={(e) => setQuestionSearch(e.target.value)}
+                      placeholder="Cari isi soal atau tipe..."
+                      className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-1.5 text-xs sm:text-sm focus:border-[#047857] focus:outline-none"
+                    />
+                  </div>
+                  <span className="text-xs text-slate-500 tabular-nums">
+                    {indexedFilteredQuestions.length} butir ditampilkan
+                  </span>
+                </div>
+              )}
+
               <div className="mt-4 space-y-3" data-testid="bank-questions-list">
                 {activeBank.questions.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500 space-y-3">
@@ -1047,8 +1109,12 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
                       <span>Mulai Buat Soal dengan AI</span>
                     </button>
                   </div>
+                ) : paginatedQuestions.items.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500">
+                    Tidak ada butir soal yang cocok dengan pencarian &ldquo;{questionSearch}&rdquo;.
+                  </div>
                 ) : (
-                  activeBank.questions.map((q, idx) => (
+                  paginatedQuestions.items.map(({ item: q, originalIndex: idx }) => (
                     <div
                       key={q.id}
                       data-testid={`bank-question-card-${idx + 1}`}
@@ -1170,6 +1236,16 @@ export const QuestionBanksView: React.FC<QuestionBanksViewProps> = ({ currentUse
                   ))
                 )}
               </div>
+              <PaginationBar
+                page={paginatedQuestions.page}
+                totalPages={paginatedQuestions.totalPages}
+                totalItems={paginatedQuestions.totalItems}
+                startIndex={paginatedQuestions.startIndex}
+                endIndex={paginatedQuestions.endIndex}
+                itemLabel="butir soal"
+                onPageChange={setQuestionPage}
+                testIdPrefix="bank-questions-pagination"
+              />
             </>
           ) : (
             <p className="text-sm text-slate-500">Pilih atau buat bank soal di sebelah kiri.</p>

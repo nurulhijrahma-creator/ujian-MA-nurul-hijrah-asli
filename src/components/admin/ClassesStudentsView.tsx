@@ -1,8 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Plus, Printer, Search, Trash2, Upload } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
 import { downloadTextFile, parseCsvString, toCsvString } from '../../utils/csvAndExport';
+import { paginateItems } from '../../utils/syncOptimization';
 import type { ClassRoom, StudentParticipant } from '../../types';
+import { PaginationBar } from '../common/PaginationBar';
 import { StatusBadge } from '../common/StatusBadge';
 
 export const ClassesStudentsView: React.FC = () => {
@@ -26,6 +28,7 @@ export const ClassesStudentsView: React.FC = () => {
   const [stuGender, setStuGender] = useState<'L' | 'P'>('L');
   const [search, setSearch] = useState('');
   const [filterKelas, setFilterKelas] = useState('');
+  const [page, setPage] = useState(1);
   const [feedback, setFeedback] = useState('');
   const csvRef = useRef<HTMLInputElement | null>(null);
 
@@ -41,6 +44,12 @@ export const ClassesStudentsView: React.FC = () => {
         (!q || s.nama.toLowerCase().includes(q) || s.noPeserta.toLowerCase().includes(q))
     );
   }, [filterKelas, search, students]);
+
+  const paginatedStudents = useMemo(() => paginateItems(filteredStudents, page, 25), [filteredStudents, page]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [filterKelas, search]);
 
   const handleAddClass = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -321,7 +330,7 @@ export const ClassesStudentsView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredStudents.map((s) => (
+              {paginatedStudents.items.map((s) => (
                 <tr key={s.id} className="hover:bg-slate-50">
                   <td className="py-2.5 px-3 font-mono text-xs font-semibold text-emerald-900">
                     {s.noPeserta}
@@ -345,6 +354,16 @@ export const ClassesStudentsView: React.FC = () => {
               ))}
             </tbody>
           </table>
+          <PaginationBar
+            page={paginatedStudents.page}
+            totalPages={paginatedStudents.totalPages}
+            totalItems={paginatedStudents.totalItems}
+            startIndex={paginatedStudents.startIndex}
+            endIndex={paginatedStudents.endIndex}
+            itemLabel="peserta"
+            onPageChange={setPage}
+            testIdPrefix="students-pagination"
+          />
         </div>
 
         {/* Printable Participant Exam Cards */}

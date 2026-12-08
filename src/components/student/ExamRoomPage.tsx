@@ -182,6 +182,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const lastProactiveSyncAtRef = useRef(0);
+  const answerDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingAnswerPatchRef = useRef<Partial<ExamSession> | null>(null);
+  const snapshotInFlightRef = useRef(false);
 
   const bank = banks.find((b) => b.id === liveSchedule.bankId);
   const orderedQuestions = useMemo(() => {
@@ -345,10 +348,35 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     [dbStatus.mode, patchSession, upsertSession]
   );
 
+  const flushPendingAnswerPatch = useCallback(async () => {
+    if (answerDebounceTimerRef.current) {
+      clearTimeout(answerDebounceTimerRef.current);
+      answerDebounceTimerRef.current = null;
+    }
+    const patch = pendingAnswerPatchRef.current;
+    if (!patch) return;
+    pendingAnswerPatchRef.current = null;
+    await persistSessionUpdate(sessionRef.current, patch);
+  }, [persistSessionUpdate]);
+
+  useEffect(() => {
+    return () => {
+      if (answerDebounceTimerRef.current) {
+        clearTimeout(answerDebounceTimerRef.current);
+        answerDebounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const finalizeExam = useCallback(
     async (finalStatus: 'Selesai' | 'Dikeluarkan' = 'Selesai', reason?: string) => {
       if (finishedOnceRef.current) return;
       finishedOnceRef.current = true;
+      if (answerDebounceTimerRef.current) {
+        clearTimeout(answerDebounceTimerRef.current);
+        answerDebounceTimerRef.current = null;
+      }
+      pendingAnswerPatchRef.current = null;
       stopLoudExamAlarm();
       setAlarmActive(false);
       saveActiveExamLock(null);
@@ -719,35 +747,41 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   // Capture compressed snapshot helper
   const takeAndUploadSnapshot = useCallback(
     async (reason: string) => {
+      if (snapshotInFlightRef.current) return undefined;
       const video = videoRef.current;
       if (!video) return undefined;
-      const cap = await captureCompressedSnapshot(video, 320, 0.55);
-      if (!cap) return undefined;
+      snapshotInFlightRef.current = true;
+      try {
+        const cap = await captureCompressedSnapshot(video, 320, 0.55);
+        if (!cap) return undefined;
 
-      const uploaded = await uploadSurveillanceBlob(
-        cap.blob,
-        cap.dataUrl,
-        liveSchedule.id,
-        sessionRef.current.id,
-        'jpg'
-      );
+        const uploaded = await uploadSurveillanceBlob(
+          cap.blob,
+          cap.dataUrl,
+          liveSchedule.id,
+          sessionRef.current.id,
+          'jpg'
+        );
 
-      await addSurveillanceMedia({
-        id: `sur_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        sessionId: sessionRef.current.id,
-        scheduleId: liveSchedule.id,
-        namaSiswa: sessionRef.current.namaSiswa,
-        noPeserta: sessionRef.current.noPeserta,
-        kelasNama: sessionRef.current.kelasNama,
-        mediaType: 'snapshot',
-        reason,
-        url: uploaded.url,
-        storagePath: uploaded.storagePath,
-        sizeBytes: uploaded.sizeBytes,
-        createdAt: Date.now(),
-      });
+        await addSurveillanceMedia({
+          id: `sur_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          sessionId: sessionRef.current.id,
+          scheduleId: liveSchedule.id,
+          namaSiswa: sessionRef.current.namaSiswa,
+          noPeserta: sessionRef.current.noPeserta,
+          kelasNama: sessionRef.current.kelasNama,
+          mediaType: 'snapshot',
+          reason,
+          url: uploaded.url,
+          storagePath: uploaded.storagePath,
+          sizeBytes: uploaded.sizeBytes,
+          createdAt: Date.now(),
+        });
 
-      return uploaded.url;
+        return uploaded.url;
+      } finally {
+        snapshotInFlightRef.current = false;
+      }
     },
     [addSurveillanceMedia, liveSchedule.id]
   );
@@ -767,8 +801,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   useEffect(() => {
     if (session.status !== 'Mengerjakan' || resetByProctorMsg) return;
     let active = true;
+    let initialSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
     let snapshotTimer: ReturnType<typeof setInterval> | null = null;
     let clipTimer: ReturnType<typeof setInterval> | null = null;
+    let iceFlushTimer: ReturnType<typeof setTimeout> | null = null;
     const effectiveCamMode =
       liveSchedule.modeKamera === 'off' ? 'snapshot' : liveSchedule.modeKamera;
 
@@ -888,7 +924,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         setCameraError(null);
 
         // Initial small snapshot after 2.5s so live monitoring shows preview immediately
-        setTimeout(() => {
+        initialSnapshotTimer = setTimeout(() => {
           if (!active || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
             return;
           }
@@ -949,17 +985,21 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 sdpMid: ev.candidate.sdpMid,
                 sdpMLineIndex: ev.candidate.sdpMLineIndex,
               });
-              void upsertWebRtcSignalRef.current({
-                id: sessionRef.current.id,
-                sessionId: sessionRef.current.id,
-                scheduleId: liveSchedule.id,
-                offer: pc.localDescription
-                  ? { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
-                  : undefined,
-                studentCandidates: candidates,
-                proctorCandidates: [],
-                updatedAt: Date.now(),
-              });
+              if (!iceFlushTimer) {
+                iceFlushTimer = setTimeout(() => {
+                  iceFlushTimer = null;
+                  if (!active || !pc.localDescription) return;
+                  void upsertWebRtcSignalRef.current({
+                    id: sessionRef.current.id,
+                    sessionId: sessionRef.current.id,
+                    scheduleId: liveSchedule.id,
+                    offer: { type: pc.localDescription.type, sdp: pc.localDescription.sdp },
+                    studentCandidates: [...candidates],
+                    proctorCandidates: [],
+                    updatedAt: Date.now(),
+                  });
+                }, 350);
+              }
             }
           };
 
@@ -1035,8 +1075,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
 
     return () => {
       active = false;
+      if (initialSnapshotTimer) clearTimeout(initialSnapshotTimer);
       if (snapshotTimer) clearInterval(snapshotTimer);
       if (clipTimer) clearInterval(clipTimer);
+      if (iceFlushTimer) clearTimeout(iceFlushTimer);
       if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
       peerRef.current?.close();
       streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -1336,7 +1378,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     }
   };
 
-  const updateAnswer = (qId: string, updater: (prev: StudentAnswerValue) => StudentAnswerValue) => {
+  const updateAnswer = (
+    qId: string,
+    updater: (prev: StudentAnswerValue) => StudentAnswerValue,
+    options?: { debounceMs?: number }
+  ) => {
     const cur = sessionRef.current;
     const prevAns = cur.answers[qId] ?? {};
     const nextAnswers = {
@@ -1359,14 +1405,41 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       nilaiAkhir: scores.nilaiAkhir,
       perluKoreksiEsai: scores.perluKoreksiEsai,
     };
-    void persistSessionUpdate(updated, {
+    const patch: Partial<ExamSession> = {
       currentQuestionIndex: currentIndex,
       answers: nextAnswers,
       answeredCount: scores.answeredCount,
       skorOtomatis: scores.skorOtomatis,
       nilaiAkhir: scores.nilaiAkhir,
       perluKoreksiEsai: scores.perluKoreksiEsai,
-    });
+    };
+
+    if (options?.debounceMs && options.debounceMs > 0) {
+      setSession(updated);
+      sessionRef.current = updated;
+      try {
+        localStorage.setItem(LOCAL_DRAFT_PREFIX + updated.id, JSON.stringify(updated));
+      } catch {
+        // ignore
+      }
+      pendingAnswerPatchRef.current = patch;
+      setSavingLabel(navigator.onLine && dbStatus.mode === 'firebase' ? 'Menyimpan...' : 'Tersimpan Lokal');
+      if (answerDebounceTimerRef.current) {
+        clearTimeout(answerDebounceTimerRef.current);
+      }
+      answerDebounceTimerRef.current = setTimeout(() => {
+        answerDebounceTimerRef.current = null;
+        void flushPendingAnswerPatch();
+      }, options.debounceMs);
+      return;
+    }
+
+    if (answerDebounceTimerRef.current) {
+      clearTimeout(answerDebounceTimerRef.current);
+      answerDebounceTimerRef.current = null;
+    }
+    pendingAnswerPatchRef.current = null;
+    void persistSessionUpdate(updated, patch);
   };
 
   const toggleRagu = (qId: string) => {
@@ -2225,7 +2298,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                       value={session.answers[currentQuestion.id]?.isian ?? ''}
                       onChange={(e) => {
                         const val = e.target.value;
-                        updateAnswer(currentQuestion.id, (prev) => ({ ...prev, isian: val }));
+                        updateAnswer(currentQuestion.id, (prev) => ({ ...prev, isian: val }), {
+                          debounceMs: 750,
+                        });
                       }}
                       placeholder="Tulis jawaban singkat di sini..."
                       className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm text-slate-900 focus:border-[#047857] focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
@@ -2248,7 +2323,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                       value={session.answers[currentQuestion.id]?.uraian ?? ''}
                       onChange={(e) => {
                         const val = e.target.value;
-                        updateAnswer(currentQuestion.id, (prev) => ({ ...prev, uraian: val }));
+                        updateAnswer(currentQuestion.id, (prev) => ({ ...prev, uraian: val }), {
+                          debounceMs: 750,
+                        });
                       }}
                       placeholder="Tulis uraian jawaban di sini..."
                       className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm text-slate-900 focus:border-[#047857] focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
@@ -2261,7 +2338,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 <button
                   type="button"
                   disabled={currentIndex === 0}
-                  onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+                  onClick={() => {
+                    void flushPendingAnswerPatch();
+                    setCurrentIndex((i) => Math.max(0, i - 1));
+                  }}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 min-h-[44px]"
                 >
                   <ChevronLeft className="h-4 w-4" aria-hidden="true" />
@@ -2271,9 +2351,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 {currentIndex < orderedQuestions.length - 1 ? (
                   <button
                     type="button"
-                    onClick={() =>
-                      setCurrentIndex((i) => Math.min(orderedQuestions.length - 1, i + 1))
-                    }
+                    onClick={() => {
+                      void flushPendingAnswerPatch();
+                      setCurrentIndex((i) => Math.min(orderedQuestions.length - 1, i + 1));
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#047857] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[44px]"
                   >
                     <span>Selanjutnya</span>
@@ -2282,7 +2363,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setShowSubmitModal(true)}
+                    onClick={() => {
+                      void flushPendingAnswerPatch();
+                      setShowSubmitModal(true);
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#047857] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[44px]"
                   >
                     <Send className="h-4 w-4" aria-hidden="true" />
@@ -2377,7 +2461,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                   <button
                     key={q.id}
                     type="button"
-                    onClick={() => setCurrentIndex(idx)}
+                    onClick={() => {
+                      void flushPendingAnswerPatch();
+                      setCurrentIndex(idx);
+                    }}
                     aria-label={`Soal nomor ${idx + 1}`}
                     className={`h-10 rounded-lg border text-xs font-bold tabular-nums transition-all ${cls} ${
                       isCurrent ? 'ring-2 ring-offset-2 ring-emerald-700' : ''
@@ -2416,7 +2503,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             <button
               type="button"
               data-testid="finish-exam-btn"
-              onClick={() => setShowSubmitModal(true)}
+              onClick={() => {
+                void flushPendingAnswerPatch();
+                setShowSubmitModal(true);
+              }}
               className="mt-4 w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#047857] py-2.5 text-sm font-semibold text-white hover:bg-[#065f46] min-h-[44px]"
             >
               <Send className="h-4 w-4" aria-hidden="true" />

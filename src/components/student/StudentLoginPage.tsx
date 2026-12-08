@@ -29,11 +29,13 @@ import type { ExamSchedule, ExamSession } from '../../types';
 interface StudentLoginPageProps {
   onBack: () => void;
   onStartExam: (session: ExamSession, schedule: ExamSchedule) => void;
+  onScheduleBankChange?: (bankId?: string) => void;
 }
 
 export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
   onBack,
   onStartExam,
+  onScheduleBankChange,
 }) => {
   const {
     loading,
@@ -45,6 +47,8 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
     globalBroadcast,
     refreshFromServer,
     upsertSession,
+    lookupStudentSessions,
+    ensureBankLoaded,
   } = useCbtStore();
 
   const activeSchedules = useMemo(
@@ -82,6 +86,12 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
   const selectedScheduleId = activeSchedules.some((s) => s.id === scheduleId)
     ? scheduleId
     : activeSchedules[0]?.id ?? '';
+
+  const selectedScheduleBankId = activeSchedules.find((s) => s.id === selectedScheduleId)?.bankId;
+
+  useEffect(() => {
+    onScheduleBankChange?.(selectedScheduleBankId);
+  }, [onScheduleBankChange, selectedScheduleBankId]);
 
   const selectedKelasId = uniqueClasses.some((c) => c.id === kelasId)
     ? kelasId
@@ -277,36 +287,43 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       return;
     }
 
-    const bank = banks.find((b) => b.id === schedule.bankId);
-    if (!bank || bank.questions.length === 0) {
-      setError('Bank soal untuk jadwal ini belum tersedia atau masih kosong.');
-      return;
-    }
-
-    // Resume / check existing sessions for this participant & schedule (canonical precedence)
-    const matchingSessions = findMatchingStudentSessions(sessions, schedule.id, noPeserta);
-    const existing =
-      matchingSessions.length > 0
-        ? matchingSessions.reduce((best, cur) => pickPrimarySession(best, cur))
-        : undefined;
-
-    if (existing && existing.status === 'Selesai') {
-      setError(
-        'No. Peserta ini sudah menyelesaikan ujian pada jadwal yang dipilih. Hubungi pengawas untuk reset login jika diperlukan.'
-      );
-      return;
-    }
-
-    if (existing && existing.status === 'Dikeluarkan') {
-      setError(
-        'Sesi Anda sudah dikunci dan dikirim otomatis karena melewati batas pelanggaran. Hubungi pengawas untuk reset login.'
-      );
-      return;
-    }
-
     setSubmitting(true);
     try {
-      // Trigger fullscreen synchronously during user click gesture before async awaits
+      const [loadedBank, fetchedSessions] = await Promise.all([
+        ensureBankLoaded(schedule.bankId),
+        lookupStudentSessions(schedule.id, noPeserta),
+      ]);
+      const bank = loadedBank ?? banks.find((b) => b.id === schedule.bankId);
+      if (!bank || bank.questions.length === 0) {
+        setError('Bank soal untuk jadwal ini belum tersedia atau masih kosong.');
+        return;
+      }
+
+      // Resume / check existing sessions for this participant & schedule (canonical precedence)
+      const matchingSessions =
+        fetchedSessions.length > 0
+          ? fetchedSessions
+          : findMatchingStudentSessions(sessions, schedule.id, noPeserta);
+      const existing =
+        matchingSessions.length > 0
+          ? matchingSessions.reduce((best, cur) => pickPrimarySession(best, cur))
+          : undefined;
+
+      if (existing && existing.status === 'Selesai') {
+        setError(
+          'No. Peserta ini sudah menyelesaikan ujian pada jadwal yang dipilih. Hubungi pengawas untuk reset login jika diperlukan.'
+        );
+        return;
+      }
+
+      if (existing && existing.status === 'Dikeluarkan') {
+        setError(
+          'Sesi Anda sudah dikunci dan dikirim otomatis karena melewati batas pelanggaran. Hubungi pengawas untuk reset login.'
+        );
+        return;
+      }
+
+      // Trigger fullscreen synchronously/immediately before camera verification
       if (document.fullscreenEnabled && !document.fullscreenElement) {
         void document.documentElement.requestFullscreen().catch(() => {});
       }
@@ -708,7 +725,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
             <button
               type="submit"
               data-testid="student-start-exam-btn"
-              disabled={loading || activeSchedules.length === 0 || submitting}
+              disabled={(loading && activeSchedules.length === 0) || activeSchedules.length === 0 || submitting}
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#047857] py-3 text-sm font-semibold text-white shadow-sm hover:bg-[#065f46] disabled:bg-slate-300 disabled:cursor-not-allowed transition-colors min-h-[48px]"
             >
               <UserCheck className="h-4 w-4" aria-hidden="true" />

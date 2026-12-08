@@ -3,12 +3,15 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
+  getDocs,
   getDocsFromServer,
   limit,
   onSnapshot,
   query,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   type Firestore,
   type Unsubscribe,
@@ -65,11 +68,19 @@ import { appendProctorWarning, createProctorWarning } from '../utils/proctorWarn
 import { resolveSessionScore } from '../utils/scoring';
 import {
   applyPendingOpsToCollection,
+  buildCanonicalSessionId,
   canApplySessionPatch,
   enqueueCoalescedPendingOp,
+  findMatchingStudentSessions,
   normalizeParticipantNumber,
   type PendingWriteOp,
 } from '../utils/sessionLifecycle';
+import {
+  areSyncScopesEqual,
+  compactSnapshotForLocalStorage,
+  resolveSyncSubscriptions,
+  type SyncScope,
+} from '../utils/syncOptimization';
 
 const LOCAL_STORE_KEY = 'cbt_nh_local_db_v1';
 const BROADCAST_CHANNEL_NAME = 'cbt_nh_realtime_sync';
@@ -172,7 +183,10 @@ function getInitialLocalSnapshot(): LocalSnapshot {
 
 function saveLocalSnapshot(snap: LocalSnapshot): void {
   try {
-    localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(snap));
+    const compacted = compactSnapshotForLocalStorage(snap, {
+      preserveMediaForLocalMode: isLocalForced(),
+    });
+    localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(compacted));
   } catch {
     // ignore quota error
   }
@@ -183,6 +197,10 @@ interface CbtStoreValue {
   dbStatus: DatabaseStatusInfo;
   firebaseConfig: FirebaseConfig;
   globalBroadcast: GlobalSyncBroadcast | null;
+  syncScope: SyncScope;
+  setSyncScope: (scope: SyncScope) => void;
+  lookupStudentSessions: (scheduleId: string, noPeserta: string) => Promise<ExamSession[]>;
+  ensureBankLoaded: (bankId: string) => Promise<QuestionBank | undefined>;
   users: UserAccount[];
   subjects: Subject[];
   classes: ClassRoom[];
@@ -221,7 +239,11 @@ interface CbtStoreValue {
   upsertSchedule: (schedule: ExamSchedule) => Promise<void>;
   deleteSchedule: (id: string) => Promise<void>;
   upsertSession: (session: ExamSession) => Promise<boolean>;
-  patchSession: (id: string, partial: Partial<ExamSession>) => Promise<boolean>;
+  patchSession: (
+    id: string,
+    partial: Partial<ExamSession>,
+    options?: { broadcastSummary?: string }
+  ) => Promise<boolean>;
   sendProctorWarning: (
     sessionId: string,
     payload: { message: string; senderName: string; senderRole: Role }
@@ -318,7 +340,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     lastBroadcast: initialLocal.current.lastBroadcast ?? null,
   });
 
+  const [syncScope, setSyncScopeState] = useState<SyncScope>({ route: 'landing' });
+
   const firestoreRef = useRef<Firestore | null>(null);
+  const activeConfigRef = useRef<FirebaseConfig>(firebaseConfig);
+  activeConfigRef.current = firebaseConfig;
+  const syncScopeRef = useRef<SyncScope>(syncScope);
   const unsubsRef = useRef<Unsubscribe[]>([]);
   const broadcastRef = useRef<BroadcastChannel | null>(null);
   const lastSeenBroadcastRevRef = useRef<number>(
@@ -329,6 +356,12 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const deletedSessionIdsRef = useRef<Set<string>>(new Set());
   const remoteConfirmedSessionIdsRef = useRef<Set<string>>(new Set());
   const lastReconnectAttemptRef = useRef<number>(0);
+  const hasSeedCheckedRef = useRef(false);
+  const localSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bumpVersionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const broadcastWriteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingBroadcastPayloadRef = useRef<GlobalSyncBroadcast | null>(null);
+  const lastBroadcastWriteAtRef = useRef<number>(0);
 
   const GLOBAL_BROADCAST_DOC_ID = 'global_broadcast';
   const PENDING_OPS_KEY = 'cbt_nh_pending_ops_v1';
@@ -384,6 +417,24 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const stateRef = useRef<LocalSnapshot>(initialLocal.current);
+
+  const scheduleLocalSave = useCallback((snap: LocalSnapshot, immediate = false) => {
+    stateRef.current = snap;
+    if (immediate) {
+      if (localSaveTimerRef.current) {
+        clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = null;
+      }
+      saveLocalSnapshot(snap);
+      return;
+    }
+    if (localSaveTimerRef.current) return;
+    localSaveTimerRef.current = setTimeout(() => {
+      localSaveTimerRef.current = null;
+      saveLocalSnapshot(stateRef.current);
+    }, 900);
+  }, []);
+
   const updateLocalSnapshotKey = useCallback(
     <K extends keyof LocalSnapshot>(key: K, value: LocalSnapshot[K]) => {
       const next: LocalSnapshot = {
@@ -391,10 +442,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         [key]: value,
         syncVersion: stateRef.current.syncVersion + 1,
       };
-      stateRef.current = next;
-      saveLocalSnapshot(next);
+      scheduleLocalSave(next, isLocalForced());
     },
-    []
+    [scheduleLocalSave]
   );
 
   useEffect(() => {
@@ -413,9 +463,25 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       lastBroadcast: globalBroadcast,
       syncVersion: dbStatus.syncVersion,
     };
-    stateRef.current = snap;
-    saveLocalSnapshot(snap);
-  }, [users, subjects, classes, students, banks, schedules, sessions, feedbacks, surveillance, webrtcSignals, sheetsConfig, globalBroadcast, dbStatus.syncVersion]);
+    scheduleLocalSave(snap, isLocalForced());
+  }, [users, subjects, classes, students, banks, schedules, sessions, feedbacks, surveillance, webrtcSignals, sheetsConfig, globalBroadcast, dbStatus.syncVersion, scheduleLocalSave]);
+
+  useEffect(() => {
+    const flushLocal = () => {
+      if (localSaveTimerRef.current) {
+        clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = null;
+        saveLocalSnapshot(stateRef.current);
+      }
+    };
+    window.addEventListener('pagehide', flushLocal);
+    window.addEventListener('beforeunload', flushLocal);
+    return () => {
+      window.removeEventListener('pagehide', flushLocal);
+      window.removeEventListener('beforeunload', flushLocal);
+      flushLocal();
+    };
+  }, []);
 
   const notifyBroadcast = useCallback(() => {
     try {
@@ -453,65 +519,40 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     await batch.commit();
   }, []);
 
-  const connectToDatabase = useCallback(
-    async (cfg: FirebaseConfig): Promise<{ ok: boolean; message: string }> => {
+
+  const scheduleBumpVersion = useCallback((projectId?: string) => {
+    if (bumpVersionTimerRef.current) return;
+    bumpVersionTimerRef.current = setTimeout(() => {
+      bumpVersionTimerRef.current = null;
+      setDbStatus((prev) => ({
+        ...prev,
+        mode: 'firebase',
+        label: 'Mode Online (Firebase Firestore)',
+        projectId: projectId ?? activeConfigRef.current.projectId,
+        lastCheckedAt: Date.now(),
+        syncVersion: prev.syncVersion + 1,
+        errorMessage: undefined,
+      }));
+    }, 250);
+  }, []);
+
+  const attachScopedListeners = useCallback(
+    (db: Firestore, scope: SyncScope, projectId?: string) => {
       clearListeners();
-      if (isLocalForced()) {
-        firestoreRef.current = null;
-        const local = getInitialLocalSnapshot();
-        setUsers(local.users);
-        setSubjects(local.subjects);
-        setClasses(local.classes);
-        setStudents(local.students);
-        setBanks(local.banks);
-        setSchedules(local.schedules);
-        setSessions(local.sessions);
-        setFeedbacks(local.feedbacks);
-        setSurveillance(local.surveillance);
-        setWebrtcSignals(local.webrtcSignals);
-        setSheetsConfig(local.sheetsConfig);
+      const plan = resolveSyncSubscriptions(scope);
+
+      const handleSnapshotError = (err: Error) => {
         setDbStatus((prev) => ({
-          mode: 'local_forced',
-          label: 'Mode Lokal (Dipaksa)',
-          projectId: cfg.projectId,
+          ...prev,
           lastCheckedAt: Date.now(),
-          syncVersion: prev.syncVersion + 1,
+          errorMessage: err.message,
         }));
-        setLoading(false);
-        return { ok: true, message: 'Berjalan dalam Mode Lokal (Dipaksa).' };
-      }
+      };
 
-      try {
-        const { db } = await initFirebaseClients(cfg);
-        // Perform live server check + seed if empty (with 10s timeout guard)
-        await withTimeout(
-          seedFirestoreIfEmpty(db),
-          10000,
-          'Waktu koneksi Firestore habis (timeout 10 detik)'
-        );
+      const unsubs: Unsubscribe[] = [];
 
-        firestoreRef.current = db;
-
-        const bumpVersion = () =>
-          setDbStatus((prev) => ({
-            ...prev,
-            mode: 'firebase',
-            label: 'Mode Online (Firebase Firestore)',
-            projectId: cfg.projectId,
-            lastCheckedAt: Date.now(),
-            syncVersion: prev.syncVersion + 1,
-            errorMessage: undefined,
-          }));
-
-        const handleSnapshotError = (err: Error) => {
-          setDbStatus((prev) => ({
-            ...prev,
-            lastCheckedAt: Date.now(),
-            errorMessage: err.message,
-          }));
-        };
-
-        const unsubs: Unsubscribe[] = [
+      if (plan.listenUsers) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.users),
             (snap) => {
@@ -525,10 +566,15 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 normalizeUser
               );
               setUsers(list.length > 0 ? list : SEED_USERS);
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      }
+
+      if (plan.listenSubjects) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.subjects),
             (snap) => {
@@ -539,10 +585,15 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 normalizeSubject
               );
               setSubjects(list);
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      }
+
+      if (plan.listenClasses) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.classes),
             (snap) => {
@@ -553,10 +604,15 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 normalizeClass
               );
               setClasses(list);
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      }
+
+      if (plan.listenStudents) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.students),
             (snap) => {
@@ -567,10 +623,15 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 normalizeStudent
               );
               setStudents(list);
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      }
+
+      if (plan.listenAllBanks) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.banks),
             (snap) => {
@@ -581,10 +642,44 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 normalizeBank
               );
               setBanks(list);
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      } else if (plan.targetBankId) {
+        const bankId = plan.targetBankId;
+        unsubs.push(
+          onSnapshot(
+            doc(db, COLLECTIONS.banks, bankId),
+            (snap) => {
+              if (!snap.exists()) return;
+              const norm = normalizeBank(snap.data() as Record<string, unknown>, bankId);
+              const applied = applyPendingOpsToCollection(
+                COLLECTIONS.banks,
+                [norm],
+                getEffectivePendingOps().filter(
+                  (op) => op.colName === COLLECTIONS.banks && op.id === bankId
+                ),
+                normalizeBank
+              );
+              if (applied.length > 0) {
+                setBanks((prev) => {
+                  const idx = prev.findIndex((b) => b.id === bankId);
+                  return idx >= 0
+                    ? prev.map((b) => (b.id === bankId ? applied[0] : b))
+                    : [...prev, applied[0]];
+                });
+              }
+              scheduleBumpVersion(projectId);
+            },
+            handleSnapshotError
+          )
+        );
+      }
+
+      if (plan.listenAllSchedules) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.schedules),
             (snap) => {
@@ -595,10 +690,44 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 normalizeSchedule
               );
               setSchedules(list);
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      } else if (plan.targetScheduleId) {
+        const schId = plan.targetScheduleId;
+        unsubs.push(
+          onSnapshot(
+            doc(db, COLLECTIONS.schedules, schId),
+            (snap) => {
+              if (!snap.exists()) return;
+              const norm = normalizeSchedule(snap.data() as Record<string, unknown>, schId);
+              const applied = applyPendingOpsToCollection(
+                COLLECTIONS.schedules,
+                [norm],
+                getEffectivePendingOps().filter(
+                  (op) => op.colName === COLLECTIONS.schedules && op.id === schId
+                ),
+                normalizeSchedule
+              );
+              if (applied.length > 0) {
+                setSchedules((prev) => {
+                  const idx = prev.findIndex((sc) => sc.id === schId);
+                  return idx >= 0
+                    ? prev.map((sc) => (sc.id === schId ? applied[0] : sc))
+                    : [...prev, applied[0]];
+                });
+              }
+              scheduleBumpVersion(projectId);
+            },
+            handleSnapshotError
+          )
+        );
+      }
+
+      if (plan.listenAllSessions) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.sessions),
             (snap) => {
@@ -612,10 +741,54 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 normalizeSession
               );
               setSessions(list);
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      } else if (plan.targetSessionId) {
+        const sid = plan.targetSessionId;
+        unsubs.push(
+          onSnapshot(
+            doc(db, COLLECTIONS.sessions, sid),
+            (snap) => {
+              const relevantOps = getEffectivePendingOps().filter(
+                (op) => op.colName === COLLECTIONS.sessions && op.id === sid
+              );
+              if (snap.exists()) {
+                remoteConfirmedSessionIdsRef.current.add(sid);
+                const norm = normalizeSession(snap.data() as Record<string, unknown>, sid);
+                const applied = applyPendingOpsToCollection(
+                  COLLECTIONS.sessions,
+                  [norm],
+                  relevantOps,
+                  normalizeSession
+                );
+                setSessions((prev) => {
+                  const without = prev.filter((x) => x.id !== sid);
+                  return [...without, ...applied];
+                });
+              } else {
+                const applied = applyPendingOpsToCollection(
+                  COLLECTIONS.sessions,
+                  [],
+                  relevantOps,
+                  normalizeSession
+                );
+                setSessions((prev) => {
+                  const without = prev.filter((x) => x.id !== sid);
+                  return applied.length > 0 ? [...without, ...applied] : without;
+                });
+              }
+              scheduleBumpVersion(projectId);
+            },
+            handleSnapshotError
+          )
+        );
+      }
+
+      if (plan.listenAllFeedback) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.feedback),
             (snap) => {
@@ -628,38 +801,93 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 normalizeStudentFeedback
               ).sort((a, b) => b.updatedAt - a.updatedAt);
               setFeedbacks(list);
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      } else if (plan.feedbackSessionId) {
+        const fbSid = plan.feedbackSessionId;
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, COLLECTIONS.feedback), where('sessionId', '==', fbSid)),
+            (snap) => {
+              const rawDocs = snap.docs.map((d) =>
+                normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id)
+              );
+              const applied = applyPendingOpsToCollection(
+                COLLECTIONS.feedback,
+                rawDocs,
+                getEffectivePendingOps().filter(
+                  (op) => op.colName === COLLECTIONS.feedback
+                ),
+                normalizeStudentFeedback
+              );
+              setFeedbacks((prev) => {
+                const others = prev.filter((f) => f.sessionId !== fbSid);
+                return [...others, ...applied].sort((a, b) => b.updatedAt - a.updatedAt);
+              });
+              scheduleBumpVersion(projectId);
+            },
+            handleSnapshotError
+          )
+        );
+      }
+
+      if (plan.listenSurveillance) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.surveillance),
             (snap) => {
               setSurveillance(snap.docs.map((d) => d.data() as SurveillanceMedia));
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      }
+
+      if (plan.listenAllWebrtc) {
+        unsubs.push(
           onSnapshot(
             collection(db, COLLECTIONS.webrtc),
             (snap) => {
               setWebrtcSignals(snap.docs.map((d) => d.data() as WebRtcSignal));
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
-          ),
+          )
+        );
+      } else if (plan.webrtcSessionId) {
+        const rtcSid = plan.webrtcSessionId;
+        unsubs.push(
           onSnapshot(
-            collection(db, COLLECTIONS.settings),
+            query(collection(db, COLLECTIONS.webrtc), where('sessionId', '==', rtcSid)),
             (snap) => {
-              const sheetsDoc = snap.docs.find((d) => d.id === 'google_sheets');
-              if (sheetsDoc) {
-                setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
+              const scoped = snap.docs.map((d) => d.data() as WebRtcSignal);
+              setWebrtcSignals((prev) => {
+                const others = prev.filter((w) => w.sessionId !== rtcSid);
+                return [...others, ...scoped];
+              });
+              scheduleBumpVersion(projectId);
+            },
+            handleSnapshotError
+          )
+        );
+      }
+
+      if (plan.listenSettings) {
+        unsubs.push(
+          onSnapshot(
+            doc(db, COLLECTIONS.settings, 'google_sheets'),
+            (snap) => {
+              if (snap.exists()) {
+                setSheetsConfig(snap.data() as GoogleSheetsConfig);
               }
-              bumpVersion();
+              scheduleBumpVersion(projectId);
             },
             handleSnapshotError
           ),
-          // Centralized Firestore onSnapshot listener for instant cross-client global broadcasts
           onSnapshot(
             doc(db, COLLECTIONS.settings, GLOBAL_BROADCAST_DOC_ID),
             (snap) => {
@@ -693,23 +921,74 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               }
             },
             handleSnapshotError
-          ),
-        ];
+          )
+        );
+      }
 
-        unsubsRef.current = unsubs;
+      unsubsRef.current = unsubs;
+    },
+    [clearListeners, getEffectivePendingOps, notifyBroadcast, scheduleBumpVersion]
+  );
+
+  const connectToDatabase = useCallback(
+    async (cfg: FirebaseConfig): Promise<{ ok: boolean; message: string }> => {
+      clearListeners();
+      if (isLocalForced()) {
+        firestoreRef.current = null;
+        const local = getInitialLocalSnapshot();
+        setUsers(local.users);
+        setSubjects(local.subjects);
+        setClasses(local.classes);
+        setStudents(local.students);
+        setBanks(local.banks);
+        setSchedules(local.schedules);
+        setSessions(local.sessions);
+        setFeedbacks(local.feedbacks);
+        setSurveillance(local.surveillance);
+        setWebrtcSignals(local.webrtcSignals);
+        setSheetsConfig(local.sheetsConfig);
+        setDbStatus((prev) => ({
+          mode: 'local_forced',
+          label: 'Mode Lokal (Dipaksa)',
+          projectId: cfg.projectId,
+          lastCheckedAt: Date.now(),
+          syncVersion: prev.syncVersion + 1,
+        }));
+        setLoading(false);
+        return { ok: true, message: 'Berjalan dalam Mode Lokal (Dipaksa).' };
+      }
+
+      try {
+        const { db } = await withTimeout(
+          initFirebaseClients(cfg),
+          5000,
+          'Inisialisasi Firebase Client'
+        );
+        firestoreRef.current = db;
+        attachScopedListeners(db, syncScopeRef.current, cfg.projectId);
+
         setDbStatus((prev) => ({
           mode: 'firebase',
           label: 'Mode Online (Firebase Firestore)',
           projectId: cfg.projectId,
           lastCheckedAt: Date.now(),
           syncVersion: prev.syncVersion + 1,
+          errorMessage: undefined,
         }));
         setLoading(false);
+
+        // Non-blocking background seed verification once per session so initial render never hangs
+        if (!hasSeedCheckedRef.current) {
+          hasSeedCheckedRef.current = true;
+          void withTimeout(seedFirestoreIfEmpty(db), 8000, 'seedCheck').catch(() => {
+            hasSeedCheckedRef.current = false;
+          });
+        }
+
         return { ok: true, message: `Terhubung ke Firebase Firestore (${cfg.projectId}).` };
       } catch (err) {
         firestoreRef.current = null;
         const msg = err instanceof Error ? err.message : String(err);
-        // Preserve in-memory state if already populated so background reconnect attempts never wipe unsynced edits
         setDbStatus((prev) => ({
           mode: 'local_fallback',
           label: 'Mode Lokal (Fallback Otomatis)',
@@ -725,7 +1004,23 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         };
       }
     },
-    [clearListeners, getEffectivePendingOps, notifyBroadcast, seedFirestoreIfEmpty]
+    [attachScopedListeners, clearListeners, seedFirestoreIfEmpty]
+  );
+
+  const setSyncScope = useCallback(
+    (nextScope: SyncScope) => {
+      if (areSyncScopesEqual(syncScopeRef.current, nextScope)) return;
+      syncScopeRef.current = nextScope;
+      setSyncScopeState(nextScope);
+      if (firestoreRef.current && !isLocalForced()) {
+        attachScopedListeners(
+          firestoreRef.current,
+          nextScope,
+          activeConfigRef.current.projectId
+        );
+      }
+    },
+    [attachScopedListeners]
   );
 
   const flushPendingOps = useCallback(async (): Promise<boolean> => {
@@ -835,139 +1130,370 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     await flushPendingOps();
 
-    const settled = await Promise.allSettled([
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.users)), 6000, 'users'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.subjects)), 6000, 'subjects'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.classes)), 6000, 'classes'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.students)), 6000, 'students'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.banks)), 6000, 'banks'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.schedules)), 6000, 'schedules'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.sessions)), 6000, 'sessions'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.feedback)), 6000, 'feedback'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.surveillance)), 6000, 'surveillance'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.webrtc)), 6000, 'webrtc'),
-      withTimeout(getDocsFromServer(collection(db, COLLECTIONS.settings)), 6000, 'settings'),
-    ]);
+    const plan = resolveSyncSubscriptions(syncScopeRef.current);
+    const tasks: Array<Promise<void>> = [];
 
-    const [uRes, sRes, cRes, stRes, bRes, schRes, sesRes, fbRes, surRes, rtcRes, setRes] = settled;
+    if (plan.listenUsers) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.users)), 6000, 'users').then((snap) => {
+          if (!snap.empty) {
+            setUsers(
+              applyPendingOpsToCollection(
+                COLLECTIONS.users,
+                snap.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id)),
+                getEffectivePendingOps(),
+                normalizeUser
+              )
+            );
+          }
+        })
+      );
+    }
 
-    if (uRes.status === 'fulfilled' && !uRes.value.empty) {
-      setUsers(
-        applyPendingOpsToCollection(
-          COLLECTIONS.users,
-          uRes.value.docs.map((d) => normalizeUser(d.data() as Record<string, unknown>, d.id)),
-          getEffectivePendingOps(),
-          normalizeUser
+    if (plan.listenSubjects) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.subjects)), 6000, 'subjects').then(
+          (snap) => {
+            setSubjects(
+              applyPendingOpsToCollection(
+                COLLECTIONS.subjects,
+                snap.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)),
+                getEffectivePendingOps(),
+                normalizeSubject
+              )
+            );
+          }
         )
       );
     }
-    if (sRes.status === 'fulfilled') {
-      setSubjects(
-        applyPendingOpsToCollection(
-          COLLECTIONS.subjects,
-          sRes.value.docs.map((d) => normalizeSubject(d.data() as Record<string, unknown>, d.id)),
-          getEffectivePendingOps(),
-          normalizeSubject
+
+    if (plan.listenClasses) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.classes)), 6000, 'classes').then(
+          (snap) => {
+            setClasses(
+              applyPendingOpsToCollection(
+                COLLECTIONS.classes,
+                snap.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)),
+                getEffectivePendingOps(),
+                normalizeClass
+              )
+            );
+          }
         )
       );
     }
-    if (cRes.status === 'fulfilled') {
-      setClasses(
-        applyPendingOpsToCollection(
-          COLLECTIONS.classes,
-          cRes.value.docs.map((d) => normalizeClass(d.data() as Record<string, unknown>, d.id)),
-          getEffectivePendingOps(),
-          normalizeClass
+
+    if (plan.listenStudents) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.students)), 6000, 'students').then(
+          (snap) => {
+            setStudents(
+              applyPendingOpsToCollection(
+                COLLECTIONS.students,
+                snap.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)),
+                getEffectivePendingOps(),
+                normalizeStudent
+              )
+            );
+          }
         )
       );
     }
-    if (stRes.status === 'fulfilled') {
-      setStudents(
-        applyPendingOpsToCollection(
-          COLLECTIONS.students,
-          stRes.value.docs.map((d) => normalizeStudent(d.data() as Record<string, unknown>, d.id)),
-          getEffectivePendingOps(),
-          normalizeStudent
+
+    if (plan.listenAllBanks) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.banks)), 6000, 'banks').then((snap) => {
+          setBanks(
+            applyPendingOpsToCollection(
+              COLLECTIONS.banks,
+              snap.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)),
+              getEffectivePendingOps(),
+              normalizeBank
+            )
+          );
+        })
+      );
+    } else if (plan.targetBankId) {
+      const bankId = plan.targetBankId;
+      tasks.push(
+        withTimeout(getDoc(doc(db, COLLECTIONS.banks, bankId)), 6000, 'bankDoc').then((snap) => {
+          if (!snap.exists()) return;
+          const norm = normalizeBank(snap.data() as Record<string, unknown>, bankId);
+          setBanks((prev) => {
+            const idx = prev.findIndex((b) => b.id === bankId);
+            return idx >= 0 ? prev.map((b) => (b.id === bankId ? norm : b)) : [...prev, norm];
+          });
+        })
+      );
+    }
+
+    if (plan.listenAllSchedules) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.schedules)), 6000, 'schedules').then(
+          (snap) => {
+            setSchedules(
+              applyPendingOpsToCollection(
+                COLLECTIONS.schedules,
+                snap.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)),
+                getEffectivePendingOps(),
+                normalizeSchedule
+              )
+            );
+          }
+        )
+      );
+    } else if (plan.targetScheduleId) {
+      const schId = plan.targetScheduleId;
+      tasks.push(
+        withTimeout(getDoc(doc(db, COLLECTIONS.schedules, schId)), 6000, 'scheduleDoc').then((snap) => {
+          if (!snap.exists()) return;
+          const norm = normalizeSchedule(snap.data() as Record<string, unknown>, schId);
+          setSchedules((prev) => {
+            const idx = prev.findIndex((sc) => sc.id === schId);
+            return idx >= 0 ? prev.map((sc) => (sc.id === schId ? norm : sc)) : [...prev, norm];
+          });
+        })
+      );
+    }
+
+    if (plan.listenAllSessions) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.sessions)), 6000, 'sessions').then(
+          (snap) => {
+            snap.docs.forEach((d) => {
+              remoteConfirmedSessionIdsRef.current.add(d.id);
+            });
+            setSessions(
+              applyPendingOpsToCollection(
+                COLLECTIONS.sessions,
+                snap.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)),
+                getEffectivePendingOps(),
+                normalizeSession
+              )
+            );
+          }
+        )
+      );
+    } else if (plan.targetSessionId) {
+      const sid = plan.targetSessionId;
+      tasks.push(
+        withTimeout(getDoc(doc(db, COLLECTIONS.sessions, sid)), 6000, 'sessionDoc').then((snap) => {
+          if (!snap.exists()) return;
+          remoteConfirmedSessionIdsRef.current.add(sid);
+          const norm = normalizeSession(snap.data() as Record<string, unknown>, sid);
+          const applied = applyPendingOpsToCollection(
+            COLLECTIONS.sessions,
+            [norm],
+            getEffectivePendingOps().filter(
+              (op) => op.colName === COLLECTIONS.sessions && op.id === sid
+            ),
+            normalizeSession
+          );
+          if (applied.length > 0) {
+            setSessions((prev) => [...prev.filter((x) => x.id !== sid), applied[0]]);
+          }
+        })
+      );
+    }
+
+    if (plan.listenAllFeedback) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.feedback)), 6000, 'feedback').then(
+          (snap) => {
+            setFeedbacks(
+              applyPendingOpsToCollection(
+                COLLECTIONS.feedback,
+                snap.docs.map((d) =>
+                  normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id)
+                ),
+                getEffectivePendingOps(),
+                normalizeStudentFeedback
+              ).sort((a, b) => b.updatedAt - a.updatedAt)
+            );
+          }
+        )
+      );
+    } else if (plan.feedbackSessionId) {
+      const fbSid = plan.feedbackSessionId;
+      tasks.push(
+        withTimeout(
+          getDocsFromServer(query(collection(db, COLLECTIONS.feedback), where('sessionId', '==', fbSid))),
+          6000,
+          'feedbackScoped'
+        ).then((snap) => {
+          const applied = applyPendingOpsToCollection(
+            COLLECTIONS.feedback,
+            snap.docs.map((d) =>
+              normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id)
+            ),
+            getEffectivePendingOps().filter((op) => op.colName === COLLECTIONS.feedback),
+            normalizeStudentFeedback
+          );
+          setFeedbacks((prev) =>
+            [...prev.filter((f) => f.sessionId !== fbSid), ...applied].sort(
+              (a, b) => b.updatedAt - a.updatedAt
+            )
+          );
+        })
+      );
+    }
+
+    if (plan.listenSurveillance) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.surveillance)), 6000, 'surveillance').then(
+          (snap) => {
+            setSurveillance(snap.docs.map((d) => d.data() as SurveillanceMedia));
+          }
         )
       );
     }
-    if (bRes.status === 'fulfilled') {
-      setBanks(
-        applyPendingOpsToCollection(
-          COLLECTIONS.banks,
-          bRes.value.docs.map((d) => normalizeBank(d.data() as Record<string, unknown>, d.id)),
-          getEffectivePendingOps(),
-          normalizeBank
+
+    if (plan.listenAllWebrtc) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.webrtc)), 6000, 'webrtc').then((snap) => {
+          setWebrtcSignals(snap.docs.map((d) => d.data() as WebRtcSignal));
+        })
+      );
+    } else if (plan.webrtcSessionId) {
+      const rtcSid = plan.webrtcSessionId;
+      tasks.push(
+        withTimeout(
+          getDocsFromServer(query(collection(db, COLLECTIONS.webrtc), where('sessionId', '==', rtcSid))),
+          6000,
+          'webrtcScoped'
+        ).then((snap) => {
+          const scoped = snap.docs.map((d) => d.data() as WebRtcSignal);
+          setWebrtcSignals((prev) => [...prev.filter((w) => w.sessionId !== rtcSid), ...scoped]);
+        })
+      );
+    }
+
+    if (plan.listenSettings) {
+      tasks.push(
+        withTimeout(getDocsFromServer(collection(db, COLLECTIONS.settings)), 6000, 'settings').then(
+          (snap) => {
+            const sheetsDoc = snap.docs.find((d) => d.id === 'google_sheets');
+            if (sheetsDoc) {
+              setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
+            }
+            const broadcastDoc = snap.docs.find((d) => d.id === GLOBAL_BROADCAST_DOC_ID);
+            if (broadcastDoc) {
+              const b = broadcastDoc.data() as Partial<GlobalSyncBroadcast>;
+              const rev = typeof b.revision === 'number' ? b.revision : Number(b.updatedAt ?? 0);
+              if (rev >= lastSeenBroadcastRevRef.current) {
+                lastSeenBroadcastRevRef.current = rev;
+                const parsed: GlobalSyncBroadcast = {
+                  id: GLOBAL_BROADCAST_DOC_ID,
+                  revision: rev,
+                  eventType: (b.eventType as GlobalSyncEventType) ?? 'manual_sync',
+                  summary: typeof b.summary === 'string' ? b.summary : 'Sinkronisasi server selesai',
+                  updatedAt: typeof b.updatedAt === 'number' ? b.updatedAt : Date.now(),
+                  ...(typeof b.actorName === 'string' ? { actorName: b.actorName } : {}),
+                };
+                setGlobalBroadcast(parsed);
+                setDbStatus((prev) => ({ ...prev, lastBroadcast: parsed }));
+              }
+            }
+          }
         )
       );
     }
-    if (schRes.status === 'fulfilled') {
-      setSchedules(
-        applyPendingOpsToCollection(
-          COLLECTIONS.schedules,
-          schRes.value.docs.map((d) => normalizeSchedule(d.data() as Record<string, unknown>, d.id)),
-          getEffectivePendingOps(),
-          normalizeSchedule
-        )
-      );
-    }
-    if (sesRes.status === 'fulfilled') {
-      sesRes.value.docs.forEach((d) => {
-        remoteConfirmedSessionIdsRef.current.add(d.id);
-      });
-      setSessions(
-        applyPendingOpsToCollection(
-          COLLECTIONS.sessions,
-          sesRes.value.docs.map((d) => normalizeSession(d.data() as Record<string, unknown>, d.id)),
-          getEffectivePendingOps(),
-          normalizeSession
-        )
-      );
-    }
-    if (fbRes.status === 'fulfilled') {
-      setFeedbacks(
-        applyPendingOpsToCollection(
-          COLLECTIONS.feedback,
-          fbRes.value.docs.map((d) =>
-            normalizeStudentFeedback(d.data() as Record<string, unknown>, d.id)
-          ),
-          getEffectivePendingOps(),
-          normalizeStudentFeedback
-        ).sort((a, b) => b.updatedAt - a.updatedAt)
-      );
-    }
-    if (surRes.status === 'fulfilled') {
-      setSurveillance(surRes.value.docs.map((d) => d.data() as SurveillanceMedia));
-    }
-    if (rtcRes.status === 'fulfilled') {
-      setWebrtcSignals(rtcRes.value.docs.map((d) => d.data() as WebRtcSignal));
-    }
-    if (setRes.status === 'fulfilled') {
-      const sheetsDoc = setRes.value.docs.find((d) => d.id === 'google_sheets');
-      if (sheetsDoc) {
-        setSheetsConfig(sheetsDoc.data() as GoogleSheetsConfig);
-      }
-      const broadcastDoc = setRes.value.docs.find((d) => d.id === GLOBAL_BROADCAST_DOC_ID);
-      if (broadcastDoc) {
-        const b = broadcastDoc.data() as Partial<GlobalSyncBroadcast>;
-        const rev = typeof b.revision === 'number' ? b.revision : Number(b.updatedAt ?? 0);
-        if (rev >= lastSeenBroadcastRevRef.current) {
-          lastSeenBroadcastRevRef.current = rev;
-          const parsed: GlobalSyncBroadcast = {
-            id: GLOBAL_BROADCAST_DOC_ID,
-            revision: rev,
-            eventType: (b.eventType as GlobalSyncEventType) ?? 'manual_sync',
-            summary: typeof b.summary === 'string' ? b.summary : 'Sinkronisasi server selesai',
-            updatedAt: typeof b.updatedAt === 'number' ? b.updatedAt : Date.now(),
-            ...(typeof b.actorName === 'string' ? { actorName: b.actorName } : {}),
-          };
-          setGlobalBroadcast(parsed);
-          setDbStatus((prev) => ({ ...prev, lastBroadcast: parsed }));
-        }
-      }
-    }
+
+    await Promise.allSettled(tasks);
     setDbStatus((prev) => ({ ...prev, lastCheckedAt: Date.now(), syncVersion: prev.syncVersion + 1 }));
   }, [connectToDatabase, firebaseConfig, flushPendingOps, getEffectivePendingOps]);
+
+  const lookupStudentSessions = useCallback(
+    async (scheduleId: string, noPeserta: string): Promise<ExamSession[]> => {
+      const localMatches = findMatchingStudentSessions(stateRef.current.sessions, scheduleId, noPeserta);
+      const db = firestoreRef.current;
+      if (!db || isLocalForced()) {
+        return localMatches;
+      }
+
+      const canonicalNo = normalizeParticipantNumber(noPeserta);
+      if (!canonicalNo) return localMatches;
+      const canonicalId = buildCanonicalSessionId(scheduleId, canonicalNo);
+
+      try {
+        const [canonicalSnap, byNoSnap] = await Promise.all([
+          withTimeout(getDoc(doc(db, COLLECTIONS.sessions, canonicalId)), 4500, 'lookupCanonicalSession'),
+          withTimeout(
+            getDocs(query(collection(db, COLLECTIONS.sessions), where('noPeserta', '==', canonicalNo))),
+            4500,
+            'lookupStudentSessionsByNo'
+          ),
+        ]);
+
+        const fetchedDocs: ExamSession[] = [];
+        const seenIds = new Set<string>();
+        if (canonicalSnap.exists()) {
+          remoteConfirmedSessionIdsRef.current.add(canonicalSnap.id);
+          seenIds.add(canonicalSnap.id);
+          fetchedDocs.push(
+            normalizeSession(canonicalSnap.data() as Record<string, unknown>, canonicalSnap.id)
+          );
+        }
+        byNoSnap.docs.forEach((d) => {
+          remoteConfirmedSessionIdsRef.current.add(d.id);
+          if (!seenIds.has(d.id)) {
+            seenIds.add(d.id);
+            fetchedDocs.push(normalizeSession(d.data() as Record<string, unknown>, d.id));
+          }
+        });
+
+        const relevantOps = getEffectivePendingOps().filter(
+          (op) => op.colName === COLLECTIONS.sessions
+        );
+        const mergedFetched = applyPendingOpsToCollection(
+          COLLECTIONS.sessions,
+          fetchedDocs,
+          relevantOps,
+          normalizeSession
+        );
+        const mergedIds = new Set(mergedFetched.map((s) => s.id));
+        const nextAll = [
+          ...stateRef.current.sessions.filter((s) => !mergedIds.has(s.id)),
+          ...mergedFetched,
+        ];
+        updateLocalSnapshotKey('sessions', nextAll);
+        setSessions(nextAll);
+        return findMatchingStudentSessions(nextAll, scheduleId, canonicalNo);
+      } catch {
+        return localMatches;
+      }
+    },
+    [getEffectivePendingOps, updateLocalSnapshotKey]
+  );
+
+  const ensureBankLoaded = useCallback(
+    async (bankId: string): Promise<QuestionBank | undefined> => {
+      if (!bankId) return undefined;
+      const existing = stateRef.current.banks.find((b) => b.id === bankId);
+      const db = firestoreRef.current;
+      if (!db || isLocalForced()) {
+        return existing;
+      }
+      if (existing && existing.questions.length > 0 && resolveSyncSubscriptions(syncScopeRef.current).listenAllBanks) {
+        return existing;
+      }
+      try {
+        const snap = await withTimeout(getDoc(doc(db, COLLECTIONS.banks, bankId)), 4500, 'ensureBankLoaded');
+        if (!snap.exists()) return existing;
+        const norm = normalizeBank(snap.data() as Record<string, unknown>, bankId);
+        const nextBanks = stateRef.current.banks.some((b) => b.id === bankId)
+          ? stateRef.current.banks.map((b) => (b.id === bankId ? norm : b))
+          : [...stateRef.current.banks, norm];
+        updateLocalSnapshotKey('banks', nextBanks);
+        setBanks(nextBanks);
+        return norm;
+      } catch {
+        return existing;
+      }
+    },
+    [updateLocalSnapshotKey]
+  );
 
   useEffect(() => {
     void connectToDatabase(firebaseConfig).then((res) => {
@@ -1054,6 +1580,14 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     return () => {
       clearInterval(retryTimer);
+      if (bumpVersionTimerRef.current) {
+        clearTimeout(bumpVersionTimerRef.current);
+        bumpVersionTimerRef.current = null;
+      }
+      if (broadcastWriteTimerRef.current) {
+        clearTimeout(broadcastWriteTimerRef.current);
+        broadcastWriteTimerRef.current = null;
+      }
       clearListeners();
       broadcastRef.current?.close();
       window.removeEventListener('storage', onStorage);
@@ -1237,7 +1771,25 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         syncVersion: prev.syncVersion + 1,
         lastBroadcast: payload,
       }));
-      await persistDoc(COLLECTIONS.settings, GLOBAL_BROADCAST_DOC_ID, payload);
+
+      // Coalesce remote global_broadcast writes to >= 1200ms intervals to avoid single-doc hotspot
+      pendingBroadcastPayloadRef.current = payload;
+      const elapsed = now - lastBroadcastWriteAtRef.current;
+      if (elapsed >= 1200 && !broadcastWriteTimerRef.current) {
+        lastBroadcastWriteAtRef.current = now;
+        pendingBroadcastPayloadRef.current = null;
+        await persistDoc(COLLECTIONS.settings, GLOBAL_BROADCAST_DOC_ID, payload);
+      } else if (!broadcastWriteTimerRef.current) {
+        broadcastWriteTimerRef.current = setTimeout(() => {
+          broadcastWriteTimerRef.current = null;
+          const queued = pendingBroadcastPayloadRef.current;
+          pendingBroadcastPayloadRef.current = null;
+          if (queued) {
+            lastBroadcastWriteAtRef.current = Date.now();
+            void persistDoc(COLLECTIONS.settings, GLOBAL_BROADCAST_DOC_ID, queued);
+          }
+        }, Math.max(200, 1200 - elapsed));
+      }
     },
     [persistDoc, updateLocalSnapshotKey]
   );
@@ -1560,25 +2112,17 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       for (const dupId of duplicateIdsToRemove) {
         void removeDoc(COLLECTIONS.sessions, dupId);
       }
-
-      if (!existing) {
-        void broadcastGlobalUpdate(
-          'session_control',
-          `Peserta "${session.namaSiswa}" (${session.kelasNama}) memulai ujian ${session.mapelNama}`
-        );
-      } else if (existing.status !== session.status) {
-        void broadcastGlobalUpdate(
-          'session_control',
-          `Sesi "${session.namaSiswa}" (${session.mapelNama}) berubah menjadi ${session.status} (Nilai: ${session.nilaiAkhir})`
-        );
-      }
       return synced;
     },
-    [broadcastGlobalUpdate, persistDoc, removeDoc, updateLocalSnapshotKey]
+    [persistDoc, removeDoc, updateLocalSnapshotKey]
   );
 
   const patchSession = useCallback(
-    async (id: string, partial: Partial<ExamSession>): Promise<boolean> => {
+    async (
+      id: string,
+      partial: Partial<ExamSession>,
+      options?: { broadcastSummary?: string }
+    ): Promise<boolean> => {
       const prev = stateRef.current.sessions;
       const target = prev.find((x) => x.id === id);
       if (!canApplySessionPatch(target, partial)) {
@@ -1600,32 +2144,8 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('sessions', next);
       setSessions(next);
       const synced = await persistDoc(COLLECTIONS.sessions, id, { id, ...partial }, true);
-      if (partial.status && target && partial.status !== target.status) {
-        const nilaiText =
-          typeof partial.nilaiAkhir === 'number' ? ` · Nilai: ${partial.nilaiAkhir}` : '';
-        void broadcastGlobalUpdate(
-          'session_control',
-          `Status ujian "${target.namaSiswa}" diperbarui menjadi ${partial.status}${nilaiText}`
-        );
-      } else if (
-        typeof partial.nilaiAkhir === 'number' &&
-        target &&
-        partial.nilaiAkhir !== target.nilaiAkhir &&
-        (target.status === 'Selesai' || target.status === 'Dikeluarkan')
-      ) {
-        void broadcastGlobalUpdate(
-          'session_control',
-          `Nilai "${target.namaSiswa}" (${target.mapelNama}) diperbarui: ${partial.nilaiAkhir}`
-        );
-      } else if (
-        typeof partial.extraMinutes === 'number' &&
-        target &&
-        partial.extraMinutes !== target.extraMinutes
-      ) {
-        void broadcastGlobalUpdate(
-          'session_control',
-          `Waktu tambahan +${partial.extraMinutes} menit untuk "${target.namaSiswa}"`
-        );
+      if (options?.broadcastSummary) {
+        void broadcastGlobalUpdate('session_control', options.broadcastSummary);
       }
       return synced;
     },
@@ -1794,14 +2314,9 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateLocalSnapshotKey('feedbacks', sorted);
       setFeedbacks(sorted);
       const synced = await persistDoc(COLLECTIONS.feedback, feedback.id, feedback);
-      void broadcastGlobalUpdate(
-        'feedback_update',
-        `Masukan baru dari "${feedback.namaSiswa}" (${feedback.mapelNama})`,
-        feedback.namaSiswa
-      );
       return synced;
     },
-    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
+    [persistDoc, updateLocalSnapshotKey]
   );
 
   const markFeedbackRead = useCallback(
@@ -1993,6 +2508,10 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         dbStatus,
         firebaseConfig,
         globalBroadcast,
+        syncScope,
+        setSyncScope,
+        lookupStudentSessions,
+        ensureBankLoaded,
         users,
         subjects,
         classes,

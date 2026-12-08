@@ -8,34 +8,43 @@ import { getActiveStorage } from './firebaseConfig';
 export async function captureCompressedSnapshot(
   videoEl: HTMLVideoElement,
   maxWidth = 320,
-  quality = 0.55
+  quality = 0.52
 ): Promise<{ blob: Blob; dataUrl: string; sizeBytes: number } | null> {
   if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
     return null;
   }
 
-  const scale = Math.min(1, maxWidth / videoEl.videoWidth);
-  const w = Math.max(1, Math.round(videoEl.videoWidth * scale));
-  const h = Math.max(1, Math.round(videoEl.videoHeight * scale));
+  const encodeAt = async (targetWidth: number, targetQuality: number) => {
+    const scale = Math.min(1, targetWidth / videoEl.videoWidth);
+    const w = Math.max(1, Math.round(videoEl.videoWidth * scale));
+    const h = Math.max(1, Math.round(videoEl.videoHeight * scale));
 
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
 
-  ctx.drawImage(videoEl, 0, 0, w, h);
-  const dataUrl = canvas.toDataURL('image/jpeg', quality);
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), 'image/jpeg', quality)
-  );
-  if (!blob) return null;
+    ctx.drawImage(videoEl, 0, 0, w, h);
+    const dataUrl = canvas.toDataURL('image/jpeg', targetQuality);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', targetQuality)
+    );
+    if (!blob) return null;
 
-  return {
-    blob,
-    dataUrl,
-    sizeBytes: blob.size,
+    return {
+      blob,
+      dataUrl,
+      sizeBytes: blob.size,
+    };
   };
+
+  const initial = await encodeAt(maxWidth, quality);
+  if (!initial) return null;
+  if (initial.sizeBytes <= 18_000) return initial;
+
+  const compact = await encodeAt(Math.min(maxWidth, 240), Math.min(quality, 0.38));
+  return compact && compact.sizeBytes < initial.sizeBytes ? compact : initial;
 }
 
 /**

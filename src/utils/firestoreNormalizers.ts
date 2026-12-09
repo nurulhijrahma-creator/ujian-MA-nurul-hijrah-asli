@@ -1,4 +1,5 @@
 import { normalizeProctorWarnings } from './proctorWarnings';
+import { normalizeReentryLogs } from './reentryTracking';
 import { sanitizeQuestionItem } from './richContent';
 export { normalizeStudentFeedback } from './studentFeedback';
 import type {
@@ -187,6 +188,21 @@ export function normalizeSession(raw: Record<string, unknown>, docId: string): E
     answers,
     tabViolations: num(raw.tabViolations ?? raw.violations ?? raw.pelanggaranTab ?? raw.pelanggaran, 0),
     violationLogs: Array.isArray(raw.violationLogs) ? raw.violationLogs : [],
+    faceViolations: num(raw.faceViolations, 0),
+    faceVisible: typeof raw.faceVisible === 'boolean' ? raw.faceVisible : true,
+    lastFaceWarningAt:
+      raw.lastFaceWarningAt !== undefined ? num(raw.lastFaceWarningAt) : undefined,
+    reentryAttempts: num(raw.reentryAttempts, 0),
+    lastReentryAttemptAt:
+      raw.lastReentryAttemptAt !== undefined ? num(raw.lastReentryAttemptAt) : undefined,
+    reentryLogs: normalizeReentryLogs(raw.reentryLogs),
+    remoteVolumeBoost:
+      raw.remoteVolumeBoost !== undefined
+        ? Math.min(4, Math.max(1, num(raw.remoteVolumeBoost, 1)))
+        : 1,
+    remoteVolumeUpdatedAt:
+      raw.remoteVolumeUpdatedAt !== undefined ? num(raw.remoteVolumeUpdatedAt) : undefined,
+    remoteVolumeBy: str(raw.remoteVolumeBy) || undefined,
     proctorWarnings: normalizeProctorWarnings(raw.proctorWarnings),
     skorOtomatis: num(raw.skorOtomatis ?? raw.skor, 0),
     skorManual:

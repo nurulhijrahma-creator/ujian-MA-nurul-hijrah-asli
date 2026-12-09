@@ -136,6 +136,12 @@ export interface ProctorWarning {
   acknowledgedAt?: number;
 }
 
+export interface ReentryAttemptLog {
+  timestamp: number;
+  previousStatus: 'Mengerjakan' | 'Selesai' | 'Dikeluarkan';
+  reason: string;
+}
+
 export interface ExamSession {
   id: string;
   scheduleId: string;
@@ -157,6 +163,15 @@ export interface ExamSession {
   answers: Record<string, StudentAnswerValue>;
   tabViolations: number;
   violationLogs: ViolationLog[];
+  faceViolations?: number;
+  faceVisible?: boolean;
+  lastFaceWarningAt?: number;
+  reentryAttempts?: number;
+  lastReentryAttemptAt?: number;
+  reentryLogs?: ReentryAttemptLog[];
+  remoteVolumeBoost?: number;
+  remoteVolumeUpdatedAt?: number;
+  remoteVolumeBy?: string;
   proctorWarnings?: ProctorWarning[];
   skorOtomatis: number;
   skorManual: Record<string, number>;

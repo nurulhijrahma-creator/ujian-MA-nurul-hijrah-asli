@@ -102,17 +102,24 @@ const PROGRESS_ONLY_KEYS = new Set<keyof ExamSession>([
   'totalQuestions',
   'tabViolations',
   'violationLogs',
+  'faceViolations',
+  'faceVisible',
+  'lastFaceWarningAt',
   'proctorWarnings',
   'lastHeartbeat',
   'cameraActive',
   'lastSnapshotUrl',
   'connectionState',
   'extraMinutes',
+  'remoteVolumeBoost',
+  'remoteVolumeUpdatedAt',
+  'remoteVolumeBy',
 ]);
 
 /**
  * Prevents zombie partial session creation after Reset Login (when existing is missing)
- * and blocks stale heartbeat/camera/snapshot/answer patches from mutating finalized sessions.
+ * and blocks stale heartbeat/camera/snapshot/answer patches from mutating finalized sessions,
+ * while permitting post-finish score reconciliation and blocked re-entry attempt logs.
  */
 export function canApplySessionPatch(
   existing: ExamSession | undefined,
@@ -128,7 +135,7 @@ export function canApplySessionPatch(
     return true;
   }
 
-  // Allow explicit post-finish grade reconciliation, essay manual scoring, or final sync metadata
+  // Allow explicit post-finish grade reconciliation, essay manual scoring, re-entry logs, or final sync metadata
   const keys = Object.keys(partial).filter((k) => k !== 'id') as Array<keyof ExamSession>;
   if (keys.length === 0) return false;
 
@@ -137,6 +144,9 @@ export function canApplySessionPatch(
     'nilaiAkhir' in partial ||
     'skorOtomatis' in partial ||
     'perluKoreksiEsai' in partial ||
+    'reentryAttempts' in partial ||
+    'lastReentryAttemptAt' in partial ||
+    'reentryLogs' in partial ||
     partial.status === 'Selesai' ||
     partial.status === 'Dikeluarkan';
 

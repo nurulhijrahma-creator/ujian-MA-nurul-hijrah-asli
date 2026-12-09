@@ -467,8 +467,18 @@ export const ScoreRecapView: React.FC<ScoreRecapViewProps> = ({ currentUser }) =
                           <div>
                             <StatusBadge
                               tone="red"
-                              label={`Auto-Submit (${s.tabViolations}x Pelanggaran)`}
+                              label={`Auto-Submit (${s.tabViolations}x Tab · ${s.faceViolations ?? 0}/50 Wajah)`}
                             />
+                          </div>
+                        )}
+                        {(s.reentryAttempts ?? 0) > 0 && (
+                          <div>
+                            <span
+                              data-testid={`score-recap-reentry-${s.id}`}
+                              className="inline-flex items-center rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[11px] font-semibold text-rose-800"
+                            >
+                              Coba Masuk Lagi: {s.reentryAttempts}x
+                            </span>
                           </div>
                         )}
                         {feedback && (

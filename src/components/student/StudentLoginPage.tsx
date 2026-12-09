@@ -18,6 +18,7 @@ import { useCbtStore } from '../../services/cbtStore';
 import { unlockExamAlarmAudio } from '../../services/alarmAudioService';
 import { isMediaStreamActive } from '../../utils/examSecurity';
 import { generateQuestionAndOptionOrders } from '../../utils/scoring';
+import { buildReentryAttemptPatch } from '../../utils/reentryTracking';
 import {
   buildCanonicalSessionId,
   findMatchingStudentSessions,
@@ -47,6 +48,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
     globalBroadcast,
     refreshFromServer,
     upsertSession,
+    patchSession,
     lookupStudentSessions,
     ensureBankLoaded,
   } = useCbtStore();
@@ -309,16 +311,19 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
           ? matchingSessions.reduce((best, cur) => pickPrimarySession(best, cur))
           : undefined;
 
-      if (existing && existing.status === 'Selesai') {
-        setError(
-          'No. Peserta ini sudah menyelesaikan ujian pada jadwal yang dipilih. Hubungi pengawas untuk reset login jika diperlukan.'
-        );
-        return;
-      }
+      if (existing && (existing.status === 'Selesai' || existing.status === 'Dikeluarkan')) {
+        const reentryPatch = buildReentryAttemptPatch(existing, Date.now(), namaSiswa.trim());
+        await Promise.race([
+          patchSession(existing.id, reentryPatch, {
+            broadcastSummary: `Percobaan masuk ulang ke-${reentryPatch.reentryAttempts ?? 1} oleh "${existing.namaSiswa}" (${existing.status})`,
+          }).then(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+        ]);
 
-      if (existing && existing.status === 'Dikeluarkan') {
         setError(
-          'Sesi Anda sudah dikunci dan dikirim otomatis karena melewati batas pelanggaran. Hubungi pengawas untuk reset login.'
+          existing.status === 'Selesai'
+            ? `No. Peserta ini sudah menyelesaikan ujian pada jadwal yang dipilih. Hubungi pengawas untuk reset login jika diperlukan. (Percobaan masuk ulang ke-${reentryPatch.reentryAttempts ?? 1} tercatat otomatis oleh pengawas.)`
+            : `Sesi Anda sudah dikunci dan dikirim otomatis karena melewati batas pelanggaran. Hubungi pengawas untuk reset login. (Percobaan masuk ulang ke-${reentryPatch.reentryAttempts ?? 1} tercatat otomatis oleh pengawas.)`
         );
         return;
       }

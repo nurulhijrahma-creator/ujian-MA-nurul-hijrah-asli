@@ -65,6 +65,7 @@ import {
   normalizeUser,
 } from '../utils/firestoreNormalizers';
 import { appendProctorWarning, createProctorWarning } from '../utils/proctorWarnings';
+import { clampAlarmVolumeBoost } from './alarmAudioService';
 import { resolveSessionScore } from '../utils/scoring';
 import {
   applyPendingOpsToCollection,
@@ -252,6 +253,16 @@ interface CbtStoreValue {
     sessionIds: string[],
     payload: { message: string; senderName: string; senderRole: Role }
   ) => Promise<{ sentCount: number }>;
+  setStudentVolumeBoost: (
+    sessionId: string,
+    volumeBoost: number,
+    actorName: string
+  ) => Promise<boolean>;
+  setBulkStudentVolumeBoost: (
+    sessionIds: string[],
+    volumeBoost: number,
+    actorName: string
+  ) => Promise<{ updatedCount: number }>;
   deleteSession: (id: string) => Promise<void>;
   submitStudentFeedback: (feedback: StudentFeedback) => Promise<boolean>;
   markFeedbackRead: (feedbackId: string, role: Role) => Promise<void>;
@@ -2271,6 +2282,133 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [broadcastGlobalUpdate, notifyBroadcast, persistDoc, queuePendingOp, updateLocalSnapshotKey]
   );
 
+  const setStudentVolumeBoost = useCallback(
+    async (sessionId: string, volumeBoost: number, actorName: string): Promise<boolean> => {
+      const clamped = clampAlarmVolumeBoost(volumeBoost);
+      const now = Date.now();
+      const prev = stateRef.current.sessions;
+      const target = prev.find((x) => x.id === sessionId && x.status === 'Mengerjakan');
+      if (!target) return false;
+
+      const next = prev.map((x) =>
+        x.id === target.id
+          ? {
+              ...x,
+              remoteVolumeBoost: clamped,
+              remoteVolumeUpdatedAt: now,
+              remoteVolumeBy: actorName,
+            }
+          : x
+      );
+      updateLocalSnapshotKey('sessions', next);
+      setSessions(next);
+      await persistDoc(
+        COLLECTIONS.sessions,
+        target.id,
+        {
+          id: target.id,
+          remoteVolumeBoost: clamped,
+          remoteVolumeUpdatedAt: now,
+          remoteVolumeBy: actorName,
+        },
+        true
+      );
+      void broadcastGlobalUpdate(
+        'session_control',
+        `Volume audio "${target.namaSiswa}" diatur ke ${Math.round(clamped * 100)}%`,
+        actorName
+      );
+      return true;
+    },
+    [broadcastGlobalUpdate, persistDoc, updateLocalSnapshotKey]
+  );
+
+  const setBulkStudentVolumeBoost = useCallback(
+    async (
+      sessionIds: string[],
+      volumeBoost: number,
+      actorName: string
+    ): Promise<{ updatedCount: number }> => {
+      const clamped = clampAlarmVolumeBoost(volumeBoost);
+      const now = Date.now();
+      const targetIdSet = new Set(sessionIds);
+      const prev = stateRef.current.sessions;
+      const updatedTargets: Array<{ id: string }> = [];
+
+      const next = prev.map((x) => {
+        if (!targetIdSet.has(x.id) || x.status !== 'Mengerjakan') return x;
+        updatedTargets.push({ id: x.id });
+        return {
+          ...x,
+          remoteVolumeBoost: clamped,
+          remoteVolumeUpdatedAt: now,
+          remoteVolumeBy: actorName,
+        };
+      });
+
+      if (updatedTargets.length === 0) return { updatedCount: 0 };
+
+      updateLocalSnapshotKey('sessions', next);
+      setSessions(next);
+      notifyBroadcast();
+
+      const patchPayload = {
+        remoteVolumeBoost: clamped,
+        remoteVolumeUpdatedAt: now,
+        remoteVolumeBy: actorName,
+      };
+
+      const db = firestoreRef.current;
+      if (db) {
+        try {
+          const CHUNK_SIZE = 400;
+          for (let i = 0; i < updatedTargets.length; i += CHUNK_SIZE) {
+            const chunk = updatedTargets.slice(i, i + CHUNK_SIZE);
+            const batch = writeBatch(db);
+            chunk.forEach((item) => {
+              batch.update(
+                doc(db, COLLECTIONS.sessions, item.id),
+                stripUndefinedDeep({ id: item.id, ...patchPayload }) as Record<string, unknown>
+              );
+            });
+            await withTimeout(batch.commit(), 5000, 'setBulkStudentVolumeBoost');
+          }
+          setDbStatus((prevStatus) => ({
+            ...prevStatus,
+            lastCheckedAt: Date.now(),
+            syncVersion: prevStatus.syncVersion + 1,
+          }));
+        } catch {
+          for (const item of updatedTargets) {
+            await persistDoc(
+              COLLECTIONS.sessions,
+              item.id,
+              { id: item.id, ...patchPayload },
+              true
+            );
+          }
+        }
+      } else if (!isLocalForced()) {
+        updatedTargets.forEach((item) => {
+          queuePendingOp({
+            type: 'merge',
+            colName: COLLECTIONS.sessions,
+            id: item.id,
+            data: stripUndefinedDeep({ id: item.id, ...patchPayload }),
+          });
+        });
+      }
+
+      void broadcastGlobalUpdate(
+        'session_control',
+        `Volume audio ${updatedTargets.length} peserta aktif diatur ke ${Math.round(clamped * 100)}%`,
+        actorName
+      );
+      return { updatedCount: updatedTargets.length };
+    },
+    [broadcastGlobalUpdate, notifyBroadcast, persistDoc, queuePendingOp, updateLocalSnapshotKey]
+  );
+
   const deleteSession = useCallback(
     async (id: string) => {
       const target = stateRef.current.sessions.find((x) => x.id === id);
@@ -2549,6 +2687,8 @@ export const CbtStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         patchSession,
         sendProctorWarning,
         sendBulkProctorWarnings,
+        setStudentVolumeBoost,
+        setBulkStudentVolumeBoost,
         deleteSession,
         submitStudentFeedback,
         markFeedbackRead,

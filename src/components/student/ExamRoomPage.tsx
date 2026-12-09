@@ -24,7 +24,10 @@ import {
 import { useCbtStore } from '../../services/cbtStore';
 import {
   getExamAlarmTriggerCount,
+  playFaceWarningBeep,
   playProctorWarningChime,
+  playVolumeBoostAlertBeep,
+  setExamAudioVolumeBoost,
   startLoudExamAlarm,
   stopLoudExamAlarm,
   unlockExamAlarmAudio,
@@ -39,6 +42,12 @@ import {
   getEffectiveViolationLimit,
   shouldAutoSubmitForViolation,
 } from '../../utils/examAlarm';
+import {
+  MAX_FACE_VIOLATION_TOLERANCE,
+  analyzeFaceFramePixels,
+  evaluateFaceMissingStreak,
+  type FaceCheckStatus,
+} from '../../utils/faceDetection';
 import {
   classifyExamShortcut,
   isMediaStreamActive,
@@ -166,9 +175,21 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [feedbackEditMode, setFeedbackEditMode] = useState(false);
   const [feedbackSyncNotice, setFeedbackSyncNotice] = useState<string | null>(null);
+  const [faceStatus, setFaceStatus] = useState<FaceCheckStatus>('idle');
+  const [faceReason, setFaceReason] = useState<string>('Memeriksa posisi wajah...');
+  const [faceWarning, setFaceWarning] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const mobileVideoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const faceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const faceDetectorRef = useRef<
+    { detect: (source: HTMLVideoElement) => Promise<unknown[]> } | null | undefined
+  >(undefined);
+  const faceMissingStreakRef = useRef(0);
+  const faceCheckInFlightRef = useRef(false);
+  const lastVolumeBoostRef = useRef(initialSession.remoteVolumeBoost ?? 1.0);
+  const lastVolumeUpdatedAtRef = useRef(initialSession.remoteVolumeUpdatedAt ?? 0);
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const finishedOnceRef = useRef(false);
@@ -482,13 +503,22 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       const manualJsonLocal = JSON.stringify(sessionRef.current.skorManual ?? {});
       const manualJsonRemote = JSON.stringify(liveRemoteSession.skorManual ?? {});
       const manualChanged = manualJsonLocal !== manualJsonRemote;
+      const remoteVolBoost =
+        typeof liveRemoteSession.remoteVolumeBoost === 'number'
+          ? liveRemoteSession.remoteVolumeBoost
+          : 1.0;
+      const remoteVolTs = liveRemoteSession.remoteVolumeUpdatedAt ?? 0;
+      const volumeChanged =
+        remoteVolBoost !== (sessionRef.current.remoteVolumeBoost ?? 1.0) ||
+        remoteVolTs !== (sessionRef.current.remoteVolumeUpdatedAt ?? 0);
       const isActiveWork = sessionRef.current.status === 'Mengerjakan';
 
       if (isActiveWork) {
         if (
           liveRemoteSession.extraMinutes !== sessionRef.current.extraMinutes ||
           manualChanged ||
-          warningsChanged
+          warningsChanged ||
+          volumeChanged
         ) {
           setSession((prev) => {
             const nextManual = manualChanged
@@ -514,6 +544,13 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                   }
                 : {}),
               proctorWarnings: mergedWarnings,
+              ...(volumeChanged
+                ? {
+                    remoteVolumeBoost: remoteVolBoost,
+                    remoteVolumeUpdatedAt: remoteVolTs,
+                    remoteVolumeBy: liveRemoteSession.remoteVolumeBy,
+                  }
+                : {}),
             };
             sessionRef.current = synced;
             try {
@@ -744,11 +781,36 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     };
   }, []);
 
+  const getActiveCameraVideo = useCallback((): HTMLVideoElement | null => {
+    const primary = videoRef.current;
+    const mobile = mobileVideoRef.current;
+    const isVisiblePlaying = (v: HTMLVideoElement | null) =>
+      Boolean(
+        v &&
+          v.getClientRects().length > 0 &&
+          !v.paused &&
+          v.readyState >= 2 &&
+          v.videoWidth > 0 &&
+          v.currentTime > 0
+      );
+    if (isVisiblePlaying(primary)) return primary;
+    if (isVisiblePlaying(mobile)) return mobile;
+
+    const isVisibleReady = (v: HTMLVideoElement | null) =>
+      Boolean(v && v.getClientRects().length > 0 && v.readyState >= 2 && v.videoWidth > 0);
+    if (isVisibleReady(primary)) return primary;
+    if (isVisibleReady(mobile)) return mobile;
+
+    if (primary && !primary.paused && primary.readyState >= 2 && primary.videoWidth > 0) return primary;
+    if (mobile && !mobile.paused && mobile.readyState >= 2 && mobile.videoWidth > 0) return mobile;
+    return primary ?? mobile ?? null;
+  }, []);
+
   // Capture compressed snapshot helper
   const takeAndUploadSnapshot = useCallback(
     async (reason: string) => {
       if (snapshotInFlightRef.current) return undefined;
-      const video = videoRef.current;
+      const video = getActiveCameraVideo();
       if (!video) return undefined;
       snapshotInFlightRef.current = true;
       try {
@@ -792,6 +854,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   patchSessionRef.current = patchSession;
   const takeAndUploadSnapshotRef = useRef(takeAndUploadSnapshot);
   takeAndUploadSnapshotRef.current = takeAndUploadSnapshot;
+  const finalizeExamRef = useRef(finalizeExam);
+  finalizeExamRef.current = finalizeExam;
+  const getActiveCameraVideoRef = useRef(getActiveCameraVideo);
+  getActiveCameraVideoRef.current = getActiveCameraVideo;
   const addSurveillanceMediaRef = useRef(addSurveillanceMedia);
   addSurveillanceMediaRef.current = addSurveillanceMedia;
   const upsertWebRtcSignalRef = useRef(upsertWebRtcSignal);
@@ -905,6 +971,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
+        }
+        if (mobileVideoRef.current) {
+          mobileVideoRef.current.srcObject = stream;
         }
         stream.getVideoTracks().forEach((track) => {
           track.onended = () => {
@@ -1106,10 +1175,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     }
   }, [session.id, webrtcSignals]);
 
-  // Keep Web Audio unlocked on any interaction inside the exam room
+  // Keep Web Audio unlocked and enforce Admin remote volume boost
   useEffect(() => {
     if (session.status !== 'Mengerjakan') {
       stopLoudExamAlarm();
+      setExamAudioVolumeBoost(1.0);
       setAlarmActive(false);
       return;
     }
@@ -1119,8 +1189,225 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     return () => {
       window.removeEventListener('pointerdown', warmAudio, { capture: true });
       window.removeEventListener('keydown', warmAudio, { capture: true });
+      setExamAudioVolumeBoost(1.0);
     };
   }, [session.status]);
+
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) {
+      setExamAudioVolumeBoost(1.0);
+      return;
+    }
+    const targetBoost = setExamAudioVolumeBoost(session.remoteVolumeBoost ?? 1.0);
+    const updatedAt = session.remoteVolumeUpdatedAt ?? 0;
+    const isNewIncrease =
+      updatedAt > lastVolumeUpdatedAtRef.current && targetBoost > lastVolumeBoostRef.current;
+    if (isNewIncrease && targetBoost > 1.0) {
+      playVolumeBoostAlertBeep();
+    }
+    lastVolumeBoostRef.current = targetBoost;
+    lastVolumeUpdatedAtRef.current = updatedAt;
+  }, [
+    resetByProctorMsg,
+    session.remoteVolumeBoost,
+    session.remoteVolumeUpdatedAt,
+    session.status,
+  ]);
+
+  // Keep mobile PIP video synced once cameraReady flips true
+  useEffect(() => {
+    if (cameraReady && mobileVideoRef.current && streamRef.current) {
+      if (mobileVideoRef.current.srcObject !== streamRef.current) {
+        mobileVideoRef.current.srcObject = streamRef.current;
+      }
+      void mobileVideoRef.current.play().catch(() => {});
+    }
+  }, [cameraReady]);
+
+  // Continuous on-screen face visibility check (~2s) with 50x tolerance
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) {
+      setFaceStatus('idle');
+      setFaceWarning(null);
+      faceMissingStreakRef.current = 0;
+      return;
+    }
+    if (!cameraReady || cameraError) {
+      setFaceStatus('camera_off');
+      setFaceReason('Kamera tidak aktif');
+      return;
+    }
+
+    let cancelled = false;
+
+    const getDetector = () => {
+      if (faceDetectorRef.current !== undefined) return faceDetectorRef.current;
+      try {
+        const Ctor = (
+          window as unknown as {
+            FaceDetector?: new (opts?: { fastMode?: boolean; maxDetectedFaces?: number }) => {
+              detect: (source: HTMLVideoElement) => Promise<unknown[]>;
+            };
+          }
+        ).FaceDetector;
+        faceDetectorRef.current = Ctor
+          ? new Ctor({ fastMode: true, maxDetectedFaces: 2 })
+          : null;
+      } catch {
+        faceDetectorRef.current = null;
+      }
+      return faceDetectorRef.current;
+    };
+
+    const runFaceCheck = async () => {
+      if (
+        cancelled ||
+        faceCheckInFlightRef.current ||
+        finishedOnceRef.current ||
+        sessionRef.current.status !== 'Mengerjakan'
+      ) {
+        return;
+      }
+      const video = getActiveCameraVideoRef.current();
+      if (
+        !video ||
+        video.readyState < 2 ||
+        video.videoWidth <= 0 ||
+        video.videoHeight <= 0 ||
+        video.currentTime <= 0
+      ) {
+        return;
+      }
+
+      faceCheckInFlightRef.current = true;
+      try {
+        let faceDetected = false;
+        let reasonText = 'Wajah tidak terlihat di depan kamera';
+
+        const detector = getDetector();
+        if (detector) {
+          try {
+            const faces = await detector.detect(video);
+            if (Array.isArray(faces) && faces.length > 0) {
+              faceDetected = true;
+              reasonText = 'Wajah terdeteksi di layar';
+            }
+          } catch {
+            // Fall through to pixel analyzer
+          }
+        }
+
+        if (!faceDetected) {
+          let canvas = faceCanvasRef.current;
+          if (!canvas) {
+            canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 48;
+            faceCanvasRef.current = canvas;
+          }
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, 64, 48);
+            const imgData = ctx.getImageData(0, 0, 64, 48);
+            const pixelAnalysis = analyzeFaceFramePixels(imgData.data, 64, 48);
+            faceDetected = pixelAnalysis.faceDetected;
+            reasonText = pixelAnalysis.reason;
+          }
+        }
+
+        if (cancelled || finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') {
+          return;
+        }
+
+        setFaceStatus(faceDetected ? 'detected' : 'missing');
+        setFaceReason(reasonText);
+
+        const cur = sessionRef.current;
+        const curFaceViolations = cur.faceViolations ?? 0;
+        const evalRes = evaluateFaceMissingStreak({
+          faceDetected,
+          consecutiveMissingChecks: faceMissingStreakRef.current,
+          currentFaceViolations: curFaceViolations,
+        });
+        faceMissingStreakRef.current = evalRes.nextConsecutiveMissing;
+
+        if (faceDetected) {
+          setFaceWarning(null);
+          if (cur.faceVisible !== true) {
+            void persistSessionUpdateRef.current(
+              { ...cur, faceVisible: true },
+              { faceVisible: true }
+            );
+          }
+          return;
+        }
+
+        if (!evalRes.shouldRecordViolation) {
+          return;
+        }
+
+        const nextViolations = evalRes.nextFaceViolations;
+        const remaining = evalRes.remainingTolerance;
+        const now = Date.now();
+        const logReason = `Wajah tidak terlihat di layar (${nextViolations}/${MAX_FACE_VIOLATION_TOLERANCE}): ${reasonText}`;
+        const nextLogs = [...cur.violationLogs, { timestamp: now, reason: logReason }];
+
+        const updated: ExamSession = {
+          ...cur,
+          faceViolations: nextViolations,
+          faceVisible: false,
+          lastFaceWarningAt: now,
+          violationLogs: nextLogs,
+        };
+        void persistSessionUpdateRef.current(updated, {
+          faceViolations: nextViolations,
+          faceVisible: false,
+          lastFaceWarningAt: now,
+          violationLogs: nextLogs,
+        });
+
+        playFaceWarningBeep();
+
+        const isMilestone =
+          nextViolations === 1 ||
+          nextViolations === 10 ||
+          nextViolations === 25 ||
+          nextViolations === MAX_FACE_VIOLATION_TOLERANCE ||
+          evalRes.shouldAutoSubmit;
+        if (isMilestone) {
+          void takeAndUploadSnapshotRef.current(`Peringatan Wajah (${nextViolations}/50): ${reasonText}`);
+        }
+
+        if (evalRes.shouldAutoSubmit) {
+          setFaceWarning(
+            `Wajah tidak terlihat di layar ke-${nextViolations} melebihi toleransi (${MAX_FACE_VIOLATION_TOLERANCE}x). Ujian otomatis dikumpulkan!`
+          );
+          void finalizeExamRef.current(
+            'Dikeluarkan',
+            `Wajah tidak terlihat di layar melebihi batas toleransi (${nextViolations}x > ${MAX_FACE_VIOLATION_TOLERANCE}x) — Auto-Submit`
+          );
+        } else if (nextViolations === MAX_FACE_VIOLATION_TOLERANCE) {
+          setFaceWarning(
+            `PERINGATAN WAJAH TERAKHIR (${nextViolations}/${MAX_FACE_VIOLATION_TOLERANCE}): Wajah Anda harus terlihat di layar! Sisa toleransi 0x — 1 kali lagi tidak terlihat, ujian otomatis terkirim!`
+          );
+        } else {
+          setFaceWarning(
+            `PERINGATAN WAJAH (${nextViolations}/${MAX_FACE_VIOLATION_TOLERANCE}): ${reasonText}. Wajah harus terlihat di layar! Sisa toleransi: ${remaining}x lagi.`
+          );
+        }
+      } finally {
+        faceCheckInFlightRef.current = false;
+      }
+    };
+
+    const initialTimer = setTimeout(() => void runFaceCheck(), 900);
+    const interval = setInterval(() => void runFaceCheck(), 2000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [cameraError, cameraReady, resetByProctorMsg, session.status]);
 
   const recordViolation = useCallback(
     (reason: string) => {
@@ -1589,9 +1876,19 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
 
             {autoSubmitted && (
               <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
-                Sesi dikumpulkan otomatis karena pelanggaran melebihi batas toleransi (
-                {session.tabViolations}x &gt; {effectiveViolationLimit}x). Jawaban terakhir Anda
-                tetap tersimpan dan dinilai.
+                {(session.faceViolations ?? 0) > MAX_FACE_VIOLATION_TOLERANCE ? (
+                  <>
+                    Sesi dikumpulkan otomatis karena wajah tidak terlihat di layar melebihi batas
+                    toleransi ({session.faceViolations ?? 0}x &gt; {MAX_FACE_VIOLATION_TOLERANCE}x).
+                    Jawaban terakhir Anda tetap tersimpan dan dinilai.
+                  </>
+                ) : (
+                  <>
+                    Sesi dikumpulkan otomatis karena pelanggaran melebihi batas toleransi (
+                    {session.tabViolations}x &gt; {effectiveViolationLimit}x). Jawaban terakhir Anda
+                    tetap tersimpan dan dinilai.
+                  </>
+                )}
               </div>
             )}
 
@@ -1907,6 +2204,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       data-alarm-count={alarmTriggerCount}
       data-fullscreen-active={isFullscreen ? 'true' : 'false'}
       data-camera-ready={cameraReady ? 'true' : 'false'}
+      data-face-violations={session.faceViolations ?? 0}
+      data-face-visible={faceStatus === 'missing' || session.faceVisible === false ? 'false' : 'true'}
+      data-volume-boost={session.remoteVolumeBoost ?? 1}
       className="fixed inset-0 z-50 h-screen w-screen overflow-y-auto bg-[#f3f4f6] flex flex-col select-none"
     >
       {/* Sticky Exam Header */}
@@ -1924,7 +2224,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             <div
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-mono font-bold tabular-nums ${
                 remainingSec <= 60
@@ -1953,6 +2253,16 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               <span>Mode Ujian Ketat</span>
             </span>
 
+            {(session.remoteVolumeBoost ?? 1) > 1 && (
+              <span
+                data-testid="exam-volume-boost-badge"
+                className="inline-flex items-center gap-1 rounded-lg bg-sky-400 text-slate-950 px-2.5 py-1.5 text-xs font-bold tabular-nums"
+              >
+                <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Vol Pengawas: {Math.round((session.remoteVolumeBoost ?? 1) * 100)}%</span>
+              </span>
+            )}
+
             {(session.proctorWarnings?.length ?? 0) > 0 && (
               <span
                 data-testid="student-warning-history-badge"
@@ -1976,6 +2286,45 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             )}
           </div>
         </div>
+
+        {/* Mobile Persistent Face Bar inside Sticky Header (never overlaps options or navigation buttons) */}
+        {cameraReady && !cameraError && (
+          <div
+            data-testid="mobile-face-pip"
+            className="lg:hidden bg-[#053e2f] border-t border-emerald-700/50 px-3 py-1.5 flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-14 h-10 rounded-md overflow-hidden border border-white/40 bg-slate-900 shrink-0">
+                <video
+                  ref={mobileVideoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  className="h-full w-full object-cover scale-x-[-1]"
+                />
+              </div>
+              <div className="min-w-0">
+                <span
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-bold ${
+                    faceStatus === 'missing'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-emerald-600 text-white'
+                  }`}
+                >
+                  {faceStatus === 'missing'
+                    ? `Wajah Tidak Terlihat (${session.faceViolations ?? 0}/${MAX_FACE_VIOLATION_TOLERANCE})`
+                    : 'Wajah Terlihat'}
+                </span>
+                <p className="text-[10px] text-emerald-100/90 truncate mt-0.5">
+                  Kamera pengawas aktif di layar
+                </p>
+              </div>
+            </div>
+            <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-100 tabular-nums">
+              Toleransi {session.faceViolations ?? 0}/{MAX_FACE_VIOLATION_TOLERANCE}
+            </span>
+          </div>
+        )}
       </header>
 
       {alarmActive && (
@@ -2003,6 +2352,23 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               Aktifkan Layar Penuh Kembali
             </button>
           )}
+        </div>
+      )}
+
+      {faceWarning && (
+        <div
+          data-testid="face-warning-banner"
+          role="alert"
+          aria-live="assertive"
+          className="bg-rose-600 text-white border-b-2 border-rose-800 px-4 py-3 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3 shadow-sm"
+        >
+          <div className="flex items-center gap-2.5 font-bold">
+            <Camera className="h-5 w-5 shrink-0 animate-pulse" aria-hidden="true" />
+            <span>{faceWarning}</span>
+          </div>
+          <span className="rounded-md bg-white/20 px-2.5 py-1 text-xs font-mono font-bold tabular-nums shrink-0">
+            Toleransi: {session.faceViolations ?? 0} / {MAX_FACE_VIOLATION_TOLERANCE}x
+          </span>
         </div>
       )}
 
@@ -2419,7 +2785,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                 }
               />
             </div>
-            <div className="overflow-hidden rounded-lg bg-slate-900 aspect-video flex items-center justify-center">
+            <div className="overflow-hidden rounded-lg bg-slate-900 aspect-video flex items-center justify-center relative">
               {cameraError ? (
                 <p className="px-3 text-center text-xs text-rose-200">{cameraError}</p>
               ) : (
@@ -2432,7 +2798,32 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
                   className="h-full w-full object-cover scale-x-[-1]"
                 />
               )}
+              {cameraReady && !cameraError && (
+                <span
+                  data-testid="face-status-badge"
+                  className={`absolute bottom-2 left-2 rounded-md px-2 py-0.5 text-[11px] font-bold shadow-sm ${
+                    faceStatus === 'missing'
+                      ? 'bg-rose-600 text-white'
+                      : faceStatus === 'detected'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-800/80 text-slate-100'
+                  }`}
+                >
+                  {faceStatus === 'missing'
+                    ? `Wajah Tidak Terlihat (${session.faceViolations ?? 0}/${MAX_FACE_VIOLATION_TOLERANCE})`
+                    : faceStatus === 'detected'
+                      ? 'Wajah Terlihat'
+                      : 'Memeriksa Wajah...'}
+                </span>
+              )}
             </div>
+            <p className="mt-2 text-[11px] text-slate-600">
+              {faceStatus === 'missing' ? (
+                <span className="font-semibold text-rose-700">{faceReason}</span>
+              ) : (
+                'Pastikan wajah selalu terlihat jelas di kamera selama ujian.'
+              )}
+            </p>
           </div>
 
           <div className="rounded-xl bg-white border border-slate-200 shadow-sm p-4 sm:p-5">
@@ -2489,15 +2880,29 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               </span>
             </div>
 
-            <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-600">
-              <span>Dispensasi Keluar Aplikasi</span>
-              <span
-                data-testid="exam-violation-counter"
-                className="font-mono font-bold text-slate-900 tabular-nums"
-              >
-                {session.tabViolations} / maks {effectiveViolationLimit} (sisa{' '}
-                {Math.max(0, effectiveViolationLimit - session.tabViolations)}x)
-              </span>
+            <div className="mt-4 pt-3 border-t border-slate-100 space-y-2 text-xs text-slate-600">
+              <div className="flex items-center justify-between gap-2">
+                <span>Dispensasi Keluar Aplikasi</span>
+                <span
+                  data-testid="exam-violation-counter"
+                  className="font-mono font-bold text-slate-900 tabular-nums"
+                >
+                  {session.tabViolations} / maks {effectiveViolationLimit} (sisa{' '}
+                  {Math.max(0, effectiveViolationLimit - session.tabViolations)}x)
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>Toleransi Wajah di Layar</span>
+                <span
+                  data-testid="exam-face-counter"
+                  className={`font-mono font-bold tabular-nums ${
+                    (session.faceViolations ?? 0) > 0 ? 'text-rose-700' : 'text-slate-900'
+                  }`}
+                >
+                  {session.faceViolations ?? 0} / maks {MAX_FACE_VIOLATION_TOLERANCE} (sisa{' '}
+                  {Math.max(0, MAX_FACE_VIOLATION_TOLERANCE - (session.faceViolations ?? 0))}x)
+                </span>
+              </div>
             </div>
 
             <button

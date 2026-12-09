@@ -11,6 +11,8 @@ export interface MonitoringLogRow {
   status: ExamSession['status'];
   progressText: string;
   tabViolations: number;
+  faceViolations: number;
+  reentryAttempts: number;
   extraMinutes: number;
   connectionLabel: string;
   violationEntries: Array<{
@@ -27,6 +29,8 @@ export interface MonitoringLogSummary {
   finishedCount: number;
   lockedCount: number;
   totalViolations: number;
+  totalFaceViolations: number;
+  totalReentryAttempts: number;
   studentsWithViolations: number;
   rows: MonitoringLogRow[];
 }
@@ -43,6 +47,9 @@ function formatDateTimeId(ts: number): string {
 }
 
 function formatTimeId(ts: number): string {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) {
+    return '--:--';
+  }
   try {
     return new Intl.DateTimeFormat('id-ID', {
       hour: '2-digit',
@@ -69,6 +76,8 @@ export function buildMonitoringLogSummary(
   let finishedCount = 0;
   let lockedCount = 0;
   let totalViolations = 0;
+  let totalFaceViolations = 0;
+  let totalReentryAttempts = 0;
   let studentsWithViolations = 0;
 
   const rows: MonitoringLogRow[] = sorted.map((s, idx) => {
@@ -77,15 +86,31 @@ export function buildMonitoringLogSummary(
     else lockedCount += 1;
 
     const violations = s.tabViolations || 0;
+    const faceViolations = s.faceViolations || 0;
+    const reentryAttempts = s.reentryAttempts || 0;
     totalViolations += violations;
-    if (violations > 0 || (s.violationLogs?.length ?? 0) > 0) {
+    totalFaceViolations += faceViolations;
+    totalReentryAttempts += reentryAttempts;
+    if (
+      violations > 0 ||
+      faceViolations > 0 ||
+      reentryAttempts > 0 ||
+      (s.violationLogs?.length ?? 0) > 0 ||
+      (s.reentryLogs?.length ?? 0) > 0
+    ) {
       studentsWithViolations += 1;
     }
 
-    const violationEntries = (s.violationLogs ?? []).map((v) => ({
-      timeText: formatTimeId(v.timestamp),
-      reason: v.reason,
-    }));
+    const violationEntries = [
+      ...(s.violationLogs ?? []).map((v) => ({
+        timeText: formatTimeId(typeof v === 'object' && v !== null ? v.timestamp : 0),
+        reason: typeof v === 'object' && v !== null ? v.reason : String(v ?? 'Pelanggaran tercatat'),
+      })),
+      ...(s.reentryLogs ?? []).map((r) => ({
+        timeText: formatTimeId(typeof r === 'object' && r !== null ? r.timestamp : 0),
+        reason: typeof r === 'object' && r !== null ? r.reason : String(r ?? 'Percobaan masuk ulang'),
+      })),
+    ];
 
     return {
       no: idx + 1,
@@ -97,6 +122,8 @@ export function buildMonitoringLogSummary(
       status: s.status,
       progressText: `${s.answeredCount}/${s.totalQuestions}`,
       tabViolations: violations,
+      faceViolations,
+      reentryAttempts,
       extraMinutes: s.extraMinutes || 0,
       connectionLabel: s.connectionState === 'online' ? 'Online' : 'Lokal',
       violationEntries,
@@ -111,6 +138,8 @@ export function buildMonitoringLogSummary(
     finishedCount,
     lockedCount,
     totalViolations,
+    totalFaceViolations,
+    totalReentryAttempts,
     studentsWithViolations,
     rows,
   };
@@ -253,14 +282,18 @@ export function exportMonitoringLogsPdf(
   y = drawSectionHeader(doc, '2. Riwayat Log Pelanggaran & Kejadian Pengawasan', y);
 
   const rowsWithLogs = summary.rows.filter(
-    (r) => r.tabViolations > 0 || r.violationEntries.length > 0
+    (r) =>
+      r.tabViolations > 0 ||
+      r.faceViolations > 0 ||
+      r.reentryAttempts > 0 ||
+      r.violationEntries.length > 0
   );
 
   if (rowsWithLogs.length === 0) {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(4, 120, 87);
-    doc.text('Seluruh peserta tertib — tidak ada pelanggaran pindah tab atau penguncian ujian yang tercatat.', 14, y + 4);
+    doc.text('Seluruh peserta tertib — tidak ada pelanggaran pindah tab, wajah, atau percobaan masuk ulang.', 14, y + 4);
     y += 12;
   } else {
     for (const r of rowsWithLogs) {
@@ -276,7 +309,7 @@ export function exportMonitoringLogsPdf(
       doc.setFontSize(8.5);
       doc.setTextColor(153, 27, 27);
       doc.text(
-        `${r.namaSiswa} (${r.noPeserta} · ${r.kelasNama}) — ${r.tabViolations}x pindah tab · Status: ${r.status}`,
+        `${r.namaSiswa} (${r.noPeserta} · ${r.kelasNama}) — Tab: ${r.tabViolations}x · Wajah: ${r.faceViolations}/50 · Masuk Ulang: ${r.reentryAttempts}x`,
         16.5,
         y + 5
       );
@@ -285,7 +318,7 @@ export function exportMonitoringLogsPdf(
       const entries =
         r.violationEntries.length > 0
           ? r.violationEntries
-          : [{ timeText: '-', reason: `Tercatat ${r.tabViolations} kali pelanggaran pindah tab` }];
+          : [{ timeText: '-', reason: `Tercatat ${r.tabViolations}x pindah tab, ${r.faceViolations}x wajah, ${r.reentryAttempts}x masuk ulang` }];
 
       for (const entry of entries) {
         const lines = doc.splitTextToSize(`[${entry.timeText}] ${entry.reason}`, 174) as string[];

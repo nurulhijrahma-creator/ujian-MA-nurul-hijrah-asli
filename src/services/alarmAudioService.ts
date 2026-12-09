@@ -7,6 +7,7 @@
 interface AudioEngineState {
   playing: boolean;
   triggerCount: number;
+  volumeBoost: number;
   audioCtx: AudioContext | null;
   masterGain: GainNode | null;
   compressor: DynamicsCompressorNode | null;
@@ -15,12 +16,14 @@ interface AudioEngineState {
   sirenTimer: ReturnType<typeof setInterval> | null;
   vibrateTimer: ReturnType<typeof setInterval> | null;
   fallbackAudio: HTMLAudioElement | null;
+  fallbackMediaConnected: boolean;
   fallbackWavUrl: string | null;
 }
 
 const state: AudioEngineState = {
   playing: false,
   triggerCount: 0,
+  volumeBoost: 1.0,
   audioCtx: null,
   masterGain: null,
   compressor: null,
@@ -29,8 +32,31 @@ const state: AudioEngineState = {
   sirenTimer: null,
   vibrateTimer: null,
   fallbackAudio: null,
+  fallbackMediaConnected: false,
   fallbackWavUrl: null,
 };
+
+export function clampAlarmVolumeBoost(value: number): number {
+  if (!Number.isFinite(value)) return 1.0;
+  return Math.round(Math.min(4.0, Math.max(1.0, value)) * 100) / 100;
+}
+
+export function getExamAudioVolumeBoost(): number {
+  return state.volumeBoost;
+}
+
+export function setExamAudioVolumeBoost(boost: number): number {
+  const next = clampAlarmVolumeBoost(boost);
+  state.volumeBoost = next;
+  if (state.audioCtx && state.masterGain) {
+    try {
+      state.masterGain.gain.setTargetAtTime(next, state.audioCtx.currentTime, 0.02);
+    } catch {
+      // ignore in headless/unready audio context
+    }
+  }
+  return next;
+}
 
 function getAudioContextConstructor(): typeof AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -46,17 +72,20 @@ function ensureAudioContext(): AudioContext | null {
   if (!Ctor) return null;
   if (!state.audioCtx || state.audioCtx.state === 'closed') {
     state.audioCtx = new Ctor();
+    state.compressor = null;
+    state.masterGain = null;
+    state.fallbackMediaConnected = false;
   }
   if (!state.compressor || !state.masterGain) {
     const compressor = state.audioCtx.createDynamicsCompressor();
-    compressor.threshold.setValueAtTime(-12, state.audioCtx.currentTime);
+    compressor.threshold.setValueAtTime(-16, state.audioCtx.currentTime);
     compressor.knee.setValueAtTime(10, state.audioCtx.currentTime);
-    compressor.ratio.setValueAtTime(12, state.audioCtx.currentTime);
+    compressor.ratio.setValueAtTime(14, state.audioCtx.currentTime);
     compressor.attack.setValueAtTime(0.002, state.audioCtx.currentTime);
     compressor.release.setValueAtTime(0.08, state.audioCtx.currentTime);
 
     const masterGain = state.audioCtx.createGain();
-    masterGain.gain.setValueAtTime(1.0, state.audioCtx.currentTime);
+    masterGain.gain.setValueAtTime(state.volumeBoost, state.audioCtx.currentTime);
 
     compressor.connect(masterGain);
     masterGain.connect(state.audioCtx.destination);
@@ -134,6 +163,15 @@ function ensureFallbackAudioElement(): HTMLAudioElement | null {
     audio.volume = 1.0;
     audio.preload = 'auto';
     state.fallbackAudio = audio;
+  }
+  if (state.audioCtx && state.masterGain && !state.fallbackMediaConnected) {
+    try {
+      const source = state.audioCtx.createMediaElementSource(state.fallbackAudio);
+      source.connect(state.masterGain);
+      state.fallbackMediaConnected = true;
+    } catch {
+      // ignore if browser blocks media element routing or already connected
+    }
   }
   return state.fallbackAudio;
 }
@@ -220,7 +258,7 @@ export function startLoudExamAlarm(): void {
     oscSecondary.connect(g2);
     g1.connect(state.compressor);
     g2.connect(state.compressor);
-    state.masterGain.gain.setValueAtTime(1.0, ctx.currentTime);
+    state.masterGain.gain.setValueAtTime(state.volumeBoost, ctx.currentTime);
 
     oscPrimary.start();
     oscSecondary.start();
@@ -337,6 +375,77 @@ export function playProctorWarningChime(): void {
       navigator.vibrate([180, 90, 220]);
     } catch {
       // ignore vibration unsupported error
+    }
+  }
+}
+
+/**
+ * Nada peringatan khusus ketika wajah siswa tidak terlihat di layar/kamera.
+ * Mengikuti penguatan volume yang dikendalikan oleh Admin.
+ */
+export function playFaceWarningBeep(): void {
+  const ctx = ensureAudioContext();
+  if (ctx && state.masterGain) {
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    try {
+      state.masterGain.gain.setValueAtTime(state.volumeBoost, ctx.currentTime);
+      const now = ctx.currentTime;
+      const playPulse = (freq: number, startOffset: number, duration: number) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(freq, now + startOffset);
+        gain.gain.setValueAtTime(0.001, now + startOffset);
+        gain.gain.exponentialRampToValueAtTime(0.75, now + startOffset + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + duration);
+        osc.connect(gain);
+        gain.connect(state.compressor ?? state.masterGain!);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + duration + 0.02);
+      };
+      playPulse(1180, 0, 0.14);
+      playPulse(880, 0.16, 0.16);
+    } catch {
+      // ignore WebAudio errors
+    }
+  }
+  if (!state.playing && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate([220, 80, 220]);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Nada konfirmasi singkat saat Admin menaikkan volume audio peserta secara jarak jauh.
+ */
+export function playVolumeBoostAlertBeep(): void {
+  const ctx = ensureAudioContext();
+  if (ctx && state.masterGain) {
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    try {
+      state.masterGain.gain.setValueAtTime(state.volumeBoost, ctx.currentTime);
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(1046.5, now);
+      osc.frequency.setTargetAtTime(1396.91, now + 0.08, 0.02);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.7, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+      osc.connect(gain);
+      gain.connect(state.compressor ?? state.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.3);
+    } catch {
+      // ignore WebAudio errors
     }
   }
 }

@@ -33,7 +33,10 @@ import {
   normalizeParticipantNumber,
   pickPrimarySession,
 } from '../../utils/sessionLifecycle';
-import { evaluatePreExamVolumeGate } from '../../utils/volumeGuard';
+import {
+  evaluatePreExamVolumeGate,
+  type VolumeControlConsent,
+} from '../../utils/volumeGuard';
 import type { ExamSchedule, ExamSession } from '../../types';
 
 interface StudentLoginPageProps {
@@ -91,6 +94,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
 
   const [cameraState, setCameraState] = useState<'idle' | 'requesting' | 'active' | 'error'>('idle');
   const [cameraErrorMsg, setCameraErrorMsg] = useState('');
+  const [volumeConsentStatus, setVolumeConsentStatus] = useState<VolumeControlConsent>('pending');
   const [volumeCalibrated, setVolumeCalibrated] = useState(false);
   const [volumeConfirmedMax, setVolumeConfirmedMax] = useState(false);
   const [volumeChecking, setVolumeChecking] = useState(false);
@@ -139,10 +143,11 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
     if (!volumeCalibrated) return;
     const stopMonitor = startVolumeTamperMonitor(
       () => {
+        setVolumeConsentStatus('pending');
         setVolumeCalibrated(false);
         setVolumeConfirmedMax(false);
         setVolumeGateErrorMsg(
-          'Volume terdeteksi dikecilkan atau disenyapkan! Naikkan kembali volume perangkat ke MAKSIMAL (100%) lalu verifikasi ulang.'
+          'Volume terdeteksi dikecilkan atau disenyapkan! Setujui kembali pengambilalihan audio ke MAKSIMAL (100%) untuk dapat mengikuti ujian.'
         );
       },
       { autoRestoreMedia: false, monitorContextSuspension: false }
@@ -159,13 +164,15 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       enforceMaxExamVolume();
       const snapshot = await playMaxVolumeVerificationChime();
       if (snapshot.muted || snapshot.volume < 0.99) {
+        setVolumeConsentStatus('pending');
         setVolumeCalibrated(false);
         setVolumeConfirmedMax(false);
         setVolumeGateErrorMsg(
-          'Audio terdeteksi masih disenyapkan atau di bawah 100%. Naikkan volume perangkat ke maksimal lalu tekan tombol Tes Volume lagi.'
+          'Audio terdeteksi masih disenyapkan atau di bawah 100%. Naikkan volume perangkat ke maksimal lalu tekan tombol Setujui & Ambil Alih Volume lagi.'
         );
         return false;
       }
+      setVolumeConsentStatus('approved');
       setVolumeCalibrated(true);
       setVolumeConfirmedMax(true);
       setVolumeGateErrorMsg('');
@@ -174,6 +181,16 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
     } finally {
       setVolumeChecking(false);
     }
+  }, []);
+
+  const handleRejectVolumeControl = useCallback(() => {
+    setVolumeConsentStatus('rejected');
+    setVolumeCalibrated(false);
+    setVolumeConfirmedMax(false);
+    const msg =
+      'Izin pengambilalihan kontrol volume ditolak. Anda tidak dapat mengikuti ujian kecuali menyetujui sistem mengatur & memaksimalkan volume ke 100%.';
+    setVolumeGateErrorMsg(msg);
+    setError(msg);
   }, []);
 
   const requestCameraAccess = useCallback(async (): Promise<boolean> => {
@@ -383,9 +400,10 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
         return;
       }
 
-      // Mandatory max-volume gate BEFORE entering exam
+      // Mandatory volume-takeover consent & max-volume gate BEFORE entering exam
       const audioSnapshot = getAudioGuardSnapshot();
       const volumeGateCheck = evaluatePreExamVolumeGate({
+        consentStatus: volumeConsentStatus,
         calibrated: volumeCalibrated,
         userConfirmedMax: volumeConfirmedMax,
         volume: audioSnapshot.volume,
@@ -395,7 +413,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
       if (!volumeGateCheck.allowed) {
         const msg =
           volumeGateCheck.reason ??
-          'Wajib menaikkan volume ke MAKSIMAL (100%) dan menekan Tes Audio sebelum memulai ujian.';
+          'Wajib menyetujui pengambilalihan volume ke MAKSIMAL (100%) sebelum memulai ujian.';
         setVolumeGateErrorMsg(msg);
         setError(msg);
         return;
@@ -449,6 +467,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
           kelasId: matchedScheduledClass.id,
           kelasNama: matchedScheduledClass.nama,
           cameraActive: true,
+          volumeTakeoverActive: true,
           lastHeartbeat: Date.now(),
           connectionState: dbStatus.mode === 'firebase' ? 'online' : 'offline',
         };
@@ -485,6 +504,7 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
         answers: {},
         tabViolations: 0,
         violationLogs: [],
+        volumeTakeoverActive: true,
         skorOtomatis: 0,
         skorManual: {},
         nilaiAkhir: 0,
@@ -800,51 +820,63 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
               </div>
             </div>
 
-            {/* Mandatory Max Volume Gate Card */}
+            {/* Mandatory Volume-Takeover Consent Gate Card */}
             <div
               data-testid="mandatory-volume-gate"
-              data-volume-ready={volumeCalibrated && volumeConfirmedMax ? 'true' : 'false'}
+              data-consent-status={volumeConsentStatus}
+              data-volume-ready={
+                volumeConsentStatus === 'approved' && volumeCalibrated && volumeConfirmedMax
+                  ? 'true'
+                  : 'false'
+              }
               className={`rounded-xl border p-4 space-y-3 ${
-                volumeGateErrorMsg
+                volumeGateErrorMsg || volumeConsentStatus === 'rejected'
                   ? 'border-rose-300 bg-rose-50/70'
-                  : volumeCalibrated && volumeConfirmedMax
+                  : volumeConsentStatus === 'approved' && volumeCalibrated && volumeConfirmedMax
                     ? 'border-emerald-300 bg-emerald-50/60'
                     : 'border-amber-200 bg-amber-50/60'
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  {volumeCalibrated && volumeConfirmedMax ? (
+                  {volumeConsentStatus === 'approved' && volumeCalibrated && volumeConfirmedMax ? (
                     <Volume2 className="h-4 w-4 text-emerald-700" aria-hidden="true" />
                   ) : (
-                    <VolumeX className="h-4 w-4 text-amber-700" aria-hidden="true" />
+                    <VolumeX
+                      className={`h-4 w-4 ${
+                        volumeConsentStatus === 'rejected' ? 'text-rose-700' : 'text-amber-700'
+                      }`}
+                      aria-hidden="true"
+                    />
                   )}
                   <span className="text-sm font-bold text-slate-900">
-                    Verifikasi Volume Maksimal Wajib (100%)
+                    Persetujuan Kontrol &amp; Ambil Alih Volume Maksimal (100%)
                   </span>
                 </div>
                 <StatusBadge
                   tone={
-                    volumeGateErrorMsg
+                    volumeConsentStatus === 'rejected' || volumeGateErrorMsg
                       ? 'red'
-                      : volumeCalibrated && volumeConfirmedMax
+                      : volumeConsentStatus === 'approved' && volumeCalibrated && volumeConfirmedMax
                         ? 'green'
                         : 'yellow'
                   }
                   label={
-                    volumeCalibrated && volumeConfirmedMax
-                      ? 'Volume Maksimal Aktif (100%)'
-                      : 'Wajib Naikkan Volume ke 100%'
+                    volumeConsentStatus === 'rejected'
+                      ? 'Ditolak (Tidak Bisa Ujian)'
+                      : volumeConsentStatus === 'approved' && volumeCalibrated && volumeConfirmedMax
+                        ? 'Kontrol Volume 100% Disetujui'
+                        : 'Wajib Setujui Kontrol Volume'
                   }
                 />
               </div>
 
               <p className="text-xs text-slate-700 leading-relaxed">
-                Sebelum masuk ruang ujian,{' '}
-                <strong>naikkan volume perangkat Anda ke tingkat MAKSIMAL (100%)</strong> agar nada
-                peringatan dan alarm pengawas terdengar jelas. Jika saat ujian berlangsung Anda{' '}
-                <strong>mensenyapkan (mute) atau mengecilkan volume</strong>,{' '}
-                <strong>alarm darurat akan berbunyi</strong> dan tercatat di log pengawas.
+                Untuk keamanan pengawasan, siswa <strong>wajib menyetujui sistem mengambil alih
+                kontrol audio browser dan memaksanya ke volume MAKSIMAL (100%)</strong>. Jika Anda{' '}
+                <strong>tidak menyetujui</strong>, sistem akan <strong>menolak akses masuk ujian</strong>.
+                Selama ujian berlangsung, mencoba mensenyapkan atau mengecilkan volume akan
+                mengunci layar dan membunyikan <strong>alarm sirine paksa maksimal</strong>.
               </p>
 
               {volumeGateErrorMsg && (
@@ -856,27 +888,43 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
                 </p>
               )}
 
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <button
-                  type="button"
-                  data-testid="verify-volume-btn"
-                  onClick={() => void handleVerifyMaxVolume()}
-                  disabled={volumeChecking}
-                  className={`inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors min-h-[40px] ${
-                    volumeCalibrated && volumeConfirmedMax
-                      ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
-                      : 'bg-[#047857] text-white hover:bg-[#065f46]'
-                  }`}
-                >
-                  <Volume2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>
-                    {volumeChecking
-                      ? 'Mengaktifkan & Menguji Audio...'
-                      : volumeCalibrated
-                        ? 'Volume 100% Teruji — Uji Ulang Suara'
-                        : 'Tes & Aktifkan Audio Maksimal (100%)'}
-                  </span>
-                </button>
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="verify-volume-btn"
+                    onClick={() => void handleVerifyMaxVolume()}
+                    disabled={volumeChecking}
+                    className={`inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors min-h-[40px] ${
+                      volumeConsentStatus === 'approved' && volumeCalibrated && volumeConfirmedMax
+                        ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                        : 'bg-[#047857] text-white hover:bg-[#065f46]'
+                    }`}
+                  >
+                    <Volume2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      {volumeChecking
+                        ? 'Mengambil Alih & Menguji Audio...'
+                        : volumeConsentStatus === 'approved' && volumeCalibrated
+                          ? 'Kontrol Volume 100% Aktif — Uji Ulang'
+                          : 'Setujui & Ambil Alih Volume (100%)'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="reject-volume-control-btn"
+                    onClick={handleRejectVolumeControl}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors min-h-[40px] ${
+                      volumeConsentStatus === 'rejected'
+                        ? 'border-rose-700 bg-rose-700 text-white'
+                        : 'border-rose-300 bg-white text-rose-800 hover:bg-rose-50'
+                    }`}
+                  >
+                    <VolumeX className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Tolak Kontrol Volume</span>
+                  </button>
+                </div>
 
                 <label className="inline-flex items-start gap-2 text-xs text-slate-800 cursor-pointer select-none">
                   <input
@@ -888,13 +936,16 @@ export const StudentLoginPage: React.FC<StudentLoginPageProps> = ({
                       setVolumeConfirmedMax(checked);
                       if (checked) {
                         setVolumeGateErrorMsg('');
-                        if (volumeCalibrated) setError('');
+                        if (volumeConsentStatus === 'approved' && volumeCalibrated) {
+                          setError('');
+                        }
                       }
                     }}
                     className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
                   />
                   <span>
-                    Saya sudah menaikkan volume ke <strong>MAKSIMAL (100%)</strong> dan tidak dalam mode senyap.
+                    Saya <strong>menyetujui sistem mengambil alih kontrol audio</strong> dan memaksa
+                    volume tetap <strong>MAKSIMAL (100%)</strong> selama ujian berlangsung.
                   </span>
                 </label>
               </div>

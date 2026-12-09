@@ -6,6 +6,7 @@
 
 import {
   MIN_REQUIRED_MEDIA_VOLUME,
+  computeEffectiveTakeoverGain,
   isHardwareVolumeLowerOrMuteKey,
   isMediaVolumeCompromised,
   type VolumeTamperSource,
@@ -362,8 +363,16 @@ export function startVolumeTamperMonitor(
 
   const monitor = ensureMonitorAudioElement();
   const fallback = ensureFallbackAudioElement();
+  let disposed = false;
+  let observedPlayingMonitor = false;
+
   if (monitor) {
-    void monitor.play().catch(() => {});
+    void monitor
+      .play()
+      .then(() => {
+        if (!disposed) observedPlayingMonitor = true;
+      })
+      .catch(() => {});
   }
 
   let observedRunningContext = state.audioCtx?.state === 'running';
@@ -383,11 +392,23 @@ export function startVolumeTamperMonitor(
         return true;
       }
     }
+    if (
+      monitor &&
+      autoRestoreMedia &&
+      observedPlayingMonitor &&
+      monitor.paused &&
+      (typeof document === 'undefined' || !document.hidden)
+    ) {
+      writeElementMaxVolume(monitor);
+      void monitor.play().catch(() => {});
+      onTamper({ source: 'media_paused' });
+      return true;
+    }
     return false;
   };
 
   const handleVolumeChange = (e: Event) => {
-    if (state.internalVolumeWrite) return;
+    if (disposed || state.internalVolumeWrite) return;
     const el = e.currentTarget as HTMLAudioElement | null;
     if (!el) return;
     if (el.muted) {
@@ -402,8 +423,27 @@ export function startVolumeTamperMonitor(
     }
   };
 
+  const handleMonitorPlaying = () => {
+    if (!disposed) observedPlayingMonitor = true;
+  };
+
+  const handleMonitorPauseOrStop = () => {
+    if (disposed || state.internalVolumeWrite || !observedPlayingMonitor) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (autoRestoreMedia && monitor) {
+      writeElementMaxVolume(monitor);
+      void monitor.play().catch(() => {});
+    }
+    onTamper({ source: 'media_paused' });
+  };
+
   const handleHardwareKey = (e: KeyboardEvent) => {
     if (!isHardwareVolumeLowerOrMuteKey(e.key, e.code)) return;
+    if (autoRestoreMedia) {
+      e.preventDefault();
+      e.stopPropagation();
+      enforceMaxExamVolume();
+    }
     onTamper({
       source: 'hardware_key',
       detail: e.key || e.code,
@@ -411,6 +451,7 @@ export function startVolumeTamperMonitor(
   };
 
   const handleContextStateChange = () => {
+    if (disposed) return;
     const ctx = state.audioCtx;
     if (!ctx) return;
     if (ctx.state === 'running') {
@@ -430,13 +471,44 @@ export function startVolumeTamperMonitor(
 
   monitor?.addEventListener('volumechange', handleVolumeChange);
   fallback?.addEventListener('volumechange', handleVolumeChange);
+  monitor?.addEventListener('playing', handleMonitorPlaying);
+  monitor?.addEventListener('pause', handleMonitorPauseOrStop);
+  monitor?.addEventListener('ended', handleMonitorPauseOrStop);
   state.audioCtx?.addEventListener('statechange', handleContextStateChange);
+
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', handleHardwareKey, true);
     window.addEventListener('keyup', handleHardwareKey, true);
   }
 
+  const mediaSession =
+    typeof navigator !== 'undefined' && 'mediaSession' in navigator
+      ? navigator.mediaSession
+      : null;
+  if (autoRestoreMedia && mediaSession) {
+    const blockMediaStop = () => {
+      enforceMaxExamVolume();
+      if (monitor) void monitor.play().catch(() => {});
+      onTamper({ source: 'media_paused' });
+    };
+    try {
+      mediaSession.setActionHandler('pause', blockMediaStop);
+      mediaSession.setActionHandler('stop', blockMediaStop);
+    } catch {
+      // ignore unsupported MediaSession actions
+    }
+  }
+
   const pollTimer = setInterval(() => {
+    if (disposed) return;
+    if (autoRestoreMedia) {
+      for (const el of [monitor, fallback]) {
+        if (el && (el.muted || el.volume < MIN_REQUIRED_MEDIA_VOLUME)) {
+          checkMediaElements();
+          return;
+        }
+      }
+    }
     const ctx = state.audioCtx;
     if (ctx) {
       if (ctx.state === 'running') {
@@ -459,16 +531,28 @@ export function startVolumeTamperMonitor(
       }
     }
     checkMediaElements();
-  }, 700);
+  }, 200);
 
   return () => {
+    disposed = true;
     clearInterval(pollTimer);
     monitor?.removeEventListener('volumechange', handleVolumeChange);
     fallback?.removeEventListener('volumechange', handleVolumeChange);
+    monitor?.removeEventListener('playing', handleMonitorPlaying);
+    monitor?.removeEventListener('pause', handleMonitorPauseOrStop);
+    monitor?.removeEventListener('ended', handleMonitorPauseOrStop);
     state.audioCtx?.removeEventListener('statechange', handleContextStateChange);
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', handleHardwareKey, true);
       window.removeEventListener('keyup', handleHardwareKey, true);
+    }
+    if (autoRestoreMedia && mediaSession) {
+      try {
+        mediaSession.setActionHandler('pause', null);
+        mediaSession.setActionHandler('stop', null);
+      } catch {
+        // ignore
+      }
     }
     if (monitor && !state.playing) {
       try {
@@ -536,19 +620,38 @@ function stopOscillatorsOnly(): void {
  * Menyalakan alarm darurat sangat keras secara terus-menerus.
  * Aman dipanggil berkali-kali; tidak menumpuk osilator jika sudah menyala.
  */
-export function startLoudExamAlarm(): void {
+export function startLoudExamAlarm(options?: { forceMaxBoost?: boolean }): void {
   const el = ensureFallbackAudioElement();
   writeElementMaxVolume(el);
+  writeElementMaxVolume(ensureMonitorAudioElement());
 
-  if (state.playing) return;
-  state.playing = true;
-  state.triggerCount += 1;
+  const targetGain = computeEffectiveTakeoverGain({
+    requestedBoost: state.volumeBoost,
+    isTakeoverAlarmActive: Boolean(options?.forceMaxBoost),
+  });
 
   const ctx = ensureAudioContext();
-  if (ctx && state.compressor && state.masterGain) {
+  if (ctx && state.masterGain) {
     if (ctx.state === 'suspended') {
       void ctx.resume().catch(() => {});
     }
+    try {
+      state.masterGain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
+    } catch {
+      // ignore unready context errors
+    }
+  }
+
+  if (state.playing) {
+    if (el && el.paused) {
+      void el.play().catch(() => {});
+    }
+    return;
+  }
+  state.playing = true;
+  state.triggerCount += 1;
+
+  if (ctx && state.compressor && state.masterGain) {
     stopOscillatorsOnly();
 
     const oscPrimary = ctx.createOscillator();
@@ -568,7 +671,7 @@ export function startLoudExamAlarm(): void {
     oscSecondary.connect(g2);
     g1.connect(state.compressor);
     g2.connect(state.compressor);
-    state.masterGain.gain.setValueAtTime(state.volumeBoost, ctx.currentTime);
+    state.masterGain.gain.setValueAtTime(targetGain, ctx.currentTime);
 
     oscPrimary.start();
     oscSecondary.start();
@@ -611,6 +714,14 @@ export function startLoudExamAlarm(): void {
 export function stopLoudExamAlarm(): void {
   state.playing = false;
   stopOscillatorsOnly();
+
+  if (state.audioCtx && state.masterGain) {
+    try {
+      state.masterGain.gain.setTargetAtTime(state.volumeBoost, state.audioCtx.currentTime, 0.02);
+    } catch {
+      // ignore
+    }
+  }
 
   if (state.fallbackAudio) {
     try {

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeEffectiveTakeoverGain,
   describeVolumeTamperReason,
   evaluatePreExamVolumeGate,
   evaluateVolumeTamperEvent,
@@ -20,6 +21,25 @@ describe('volumeGuard pure rules', () => {
 
     assert.equal(isHardwareMuteKey('AudioVolumeMute'), true);
     assert.equal(isHardwareMuteKey('AudioVolumeDown'), false);
+  });
+
+  it('computes forced maximum takeover gain during active volume alarms', () => {
+    assert.equal(
+      computeEffectiveTakeoverGain({ requestedBoost: 1.0, isTakeoverAlarmActive: false }),
+      1.0
+    );
+    assert.equal(
+      computeEffectiveTakeoverGain({ requestedBoost: 1.0, isTakeoverAlarmActive: true }),
+      2.5
+    );
+    assert.equal(
+      computeEffectiveTakeoverGain({ requestedBoost: 3.6, isTakeoverAlarmActive: true }),
+      3.6
+    );
+    assert.equal(
+      computeEffectiveTakeoverGain({ requestedBoost: 99, isTakeoverAlarmActive: true }),
+      4.0
+    );
   });
 
   it('detects muted or lowered media state accurately', () => {
@@ -50,9 +70,31 @@ describe('volumeGuard pure rules', () => {
     );
   });
 
-  it('blocks pre-exam entry unless audio is calibrated, unmuted at 100%, and confirmed', () => {
+  it('blocks pre-exam entry if audio control consent is pending, rejected, muted, or uncalibrated', () => {
+    const rejected = evaluatePreExamVolumeGate({
+      consentStatus: 'rejected',
+      calibrated: true,
+      userConfirmedMax: true,
+      volume: 1.0,
+      muted: false,
+      audioContextState: 'running',
+    });
+    assert.equal(rejected.allowed, false);
+    assert.ok(rejected.reason?.includes('ditolak'));
+
+    const pending = evaluatePreExamVolumeGate({
+      consentStatus: 'pending',
+      calibrated: false,
+      userConfirmedMax: false,
+      volume: 1.0,
+      muted: false,
+      audioContextState: 'running',
+    });
+    assert.equal(pending.allowed, false);
+
     assert.equal(
       evaluatePreExamVolumeGate({
+        consentStatus: 'approved',
         calibrated: false,
         userConfirmedMax: false,
         volume: 1.0,
@@ -64,6 +106,7 @@ describe('volumeGuard pure rules', () => {
 
     assert.equal(
       evaluatePreExamVolumeGate({
+        consentStatus: 'approved',
         calibrated: true,
         userConfirmedMax: false,
         volume: 1.0,
@@ -75,6 +118,7 @@ describe('volumeGuard pure rules', () => {
 
     assert.equal(
       evaluatePreExamVolumeGate({
+        consentStatus: 'approved',
         calibrated: true,
         userConfirmedMax: true,
         volume: 0.5,
@@ -86,6 +130,7 @@ describe('volumeGuard pure rules', () => {
 
     assert.equal(
       evaluatePreExamVolumeGate({
+        consentStatus: 'approved',
         calibrated: true,
         userConfirmedMax: true,
         volume: 1.0,
@@ -97,6 +142,7 @@ describe('volumeGuard pure rules', () => {
 
     assert.deepEqual(
       evaluatePreExamVolumeGate({
+        consentStatus: 'approved',
         calibrated: true,
         userConfirmedMax: true,
         volume: 1.0,
@@ -145,6 +191,19 @@ describe('volumeGuard pure rules', () => {
     assert.equal(second.shouldTriggerAlarm, true);
     assert.equal(second.shouldRecordViolation, true);
     assert.equal(second.nextVolumeViolations, 2);
+
+    const paused = evaluateVolumeTamperEvent({
+      examStatus: 'Mengerjakan',
+      source: 'media_paused',
+      currentVolumeViolations: 2,
+      lastRecordedAt: 13_000,
+      now: 16_000,
+    });
+    assert.equal(paused.shouldTriggerAlarm, true);
+    assert.equal(paused.shouldRecordViolation, true);
+    assert.equal(paused.nextVolumeViolations, 3);
+    assert.ok(paused.logEntry?.reason.includes('dijeda/dihentikan'));
+
     assert.equal(
       describeVolumeTamperReason('audio_context_suspended'),
       'Keluaran audio browser dijeda atau disenyapkan saat ujian berlangsung'
@@ -154,8 +213,8 @@ describe('volumeGuard pure rules', () => {
     const finished = evaluateVolumeTamperEvent({
       examStatus: 'Selesai',
       source: 'media_muted',
-      currentVolumeViolations: 2,
-      lastRecordedAt: 13_000,
+      currentVolumeViolations: 3,
+      lastRecordedAt: 16_000,
       now: 20_000,
     });
     assert.equal(finished.shouldTriggerAlarm, false);

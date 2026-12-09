@@ -399,6 +399,16 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
     }
   };
 
+  const handleForceMaxVolume = async (s: ExamSession) => {
+    if (isGuru || s.status !== 'Mengerjakan') return;
+    const ok = await setStudentVolumeBoost(s.id, 4.0, currentUser.nama);
+    if (ok) {
+      setCleanupMsg(
+        `Volume audio "${s.namaSiswa}" dipaksa maksimal ke 400% secara real-time.`
+      );
+    }
+  };
+
   const handleSendWarning = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!warningModal) return;
@@ -664,6 +674,15 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
                               <span>Coba Masuk Lagi: {reentryAttempts}x</span>
                             </span>
                           )}
+                          {s.status === 'Mengerjakan' && s.volumeTakeoverActive && !s.volumeMuted && (
+                            <span
+                              data-testid={`volume-takeover-badge-${s.id}`}
+                              className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800"
+                            >
+                              <Volume2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              <span>Kontrol Vol 100%</span>
+                            </span>
+                          )}
                           {volPercent > 100 && (
                             <span
                               data-testid={`volume-badge-${s.id}`}
@@ -789,16 +808,31 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
                           {s.status === 'Mengerjakan' && (
                             <>
                               {!isGuru && (
-                                <button
-                                  type="button"
-                                  aria-label={`Atur volume audio ${s.namaSiswa}`}
-                                  data-testid={`volume-student-btn-${s.id}`}
-                                  onClick={() => openSingleVolumeModal(s)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-900 hover:bg-sky-100 whitespace-nowrap"
-                                >
-                                  <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span>{volPercent > 100 ? `Vol ${volPercent}%` : 'Volume'}</span>
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    aria-label={`Atur volume audio ${s.namaSiswa}`}
+                                    data-testid={`volume-student-btn-${s.id}`}
+                                    onClick={() => openSingleVolumeModal(s)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-900 hover:bg-sky-100 whitespace-nowrap"
+                                  >
+                                    <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>{volPercent > 100 ? `Vol ${volPercent}%` : 'Volume'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Paksa volume maksimal 400% untuk ${s.namaSiswa}`}
+                                    data-testid={`force-max-volume-btn-${s.id}`}
+                                    onClick={() => void handleForceMaxVolume(s)}
+                                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                                      volPercent >= 400
+                                        ? 'border-sky-700 bg-sky-700 text-white'
+                                        : 'border-sky-400 bg-white text-sky-900 hover:bg-sky-50'
+                                    }`}
+                                  >
+                                    <span>{volPercent >= 400 ? 'Maks 400%' : 'Paksa 400%'}</span>
+                                  </button>
+                                </>
                               )}
                               <button
                                 type="button"

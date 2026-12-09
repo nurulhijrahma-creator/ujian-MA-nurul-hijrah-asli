@@ -2,11 +2,16 @@ import type { ViolationLog } from '../types';
 
 export const MIN_REQUIRED_MEDIA_VOLUME = 0.99;
 export const VOLUME_TAMPER_COOLDOWN_MS = 2500;
+export const MIN_FORCED_ALARM_VOLUME_GAIN = 2.5;
+export const MAX_ALARM_VOLUME_GAIN = 4.0;
+
+export type VolumeControlConsent = 'pending' | 'approved' | 'rejected';
 
 export type VolumeTamperSource =
   | 'hardware_key'
   | 'media_muted'
   | 'media_volume_lowered'
+  | 'media_paused'
   | 'audio_context_suspended';
 
 const HARDWARE_LOWER_OR_MUTE_KEYS = new Set([
@@ -36,6 +41,24 @@ export function isHardwareMuteKey(key?: string, code?: string): boolean {
   );
 }
 
+export function computeEffectiveTakeoverGain(input: {
+  requestedBoost: number;
+  isTakeoverAlarmActive: boolean;
+  minForcedAlarmGain?: number;
+}): number {
+  const raw = Number.isFinite(input.requestedBoost) ? input.requestedBoost : 1.0;
+  const clamped = Math.min(MAX_ALARM_VOLUME_GAIN, Math.max(1.0, raw));
+  const rounded = Math.round(clamped * 100) / 100;
+  if (!input.isTakeoverAlarmActive) {
+    return rounded;
+  }
+  const floor = Math.min(
+    MAX_ALARM_VOLUME_GAIN,
+    Math.max(1.0, input.minForcedAlarmGain ?? MIN_FORCED_ALARM_VOLUME_GAIN)
+  );
+  return Math.round(Math.max(rounded, floor) * 100) / 100;
+}
+
 export function isMediaVolumeCompromised(input: {
   volume: number;
   muted: boolean;
@@ -58,6 +81,7 @@ export function isMediaVolumeCompromised(input: {
 }
 
 export interface VolumeGateCheckInput {
+  consentStatus?: VolumeControlConsent;
   calibrated: boolean;
   userConfirmedMax: boolean;
   volume: number;
@@ -71,25 +95,39 @@ export interface VolumeGateCheckResult {
 }
 
 export function evaluatePreExamVolumeGate(input: VolumeGateCheckInput): VolumeGateCheckResult {
+  if (input.consentStatus === 'rejected') {
+    return {
+      allowed: false,
+      reason:
+        'Izin pengambilalihan kontrol volume ditolak. Anda tidak dapat mengikuti ujian kecuali menyetujui sistem mengatur dan memaksimalkan volume ke 100%.',
+    };
+  }
+  if (input.consentStatus === 'pending') {
+    return {
+      allowed: false,
+      reason:
+        'Wajib menyetujui sistem mengambil alih kontrol volume ke MAKSIMAL (100%) dengan menekan "Setujui & Ambil Alih Volume (100%)" sebelum ujian dimulai.',
+    };
+  }
   if (input.muted) {
     return {
       allowed: false,
       reason:
-        'Audio perangkat terdeteksi disenyapkan (mute). Matikan mode senyap dan naikkan volume ke MAKSIMAL (100%) terlebih dahulu.',
+        'Audio perangkat terdeteksi disenyapkan (mute). Matikan mode senyap dan setujui pengambilalihan volume MAKSIMAL (100%) terlebih dahulu.',
     };
   }
   if (!Number.isFinite(input.volume) || input.volume < MIN_REQUIRED_MEDIA_VOLUME) {
     return {
       allowed: false,
       reason:
-        'Volume audio belum maksimal (100%). Naikkan volume ke maksimal lalu tekan "Tes & Aktifkan Audio Maksimal".',
+        'Volume audio belum maksimal (100%). Setujui agar sistem memaksa volume ke maksimal lalu tekan "Setujui & Ambil Alih Volume (100%)".',
     };
   }
   if (!input.calibrated) {
     return {
       allowed: false,
       reason:
-        'Wajib menekan tombol "Tes & Aktifkan Audio Maksimal (100%)" untuk memastikan suara alarm dan pengawas terdengar jelas sebelum ujian dimulai.',
+        'Wajib menekan tombol "Setujui & Ambil Alih Volume (100%)" agar sistem dapat mengontrol penuh audio alarm selama ujian berlangsung.',
     };
   }
   if (
@@ -100,14 +138,14 @@ export function evaluatePreExamVolumeGate(input: VolumeGateCheckInput): VolumeGa
     return {
       allowed: false,
       reason:
-        'Sistem audio browser masih tertahan/senyap. Tekan tombol "Tes & Aktifkan Audio Maksimal (100%)" sekali lagi.',
+        'Sistem audio browser masih tertahan/senyap. Tekan tombol "Setujui & Ambil Alih Volume (100%)" sekali lagi.',
     };
   }
   if (!input.userConfirmedMax) {
     return {
       allowed: false,
       reason:
-        'Centang pernyataan bahwa volume perangkat sudah dinaikkan ke MAKSIMAL (100%) dan tidak disenyapkan sebelum masuk ujian.',
+        'Centang persetujuan bahwa sistem berhak mengambil alih volume perangkat Anda ke MAKSIMAL (100%) dan tidak akan disenyapkan selama ujian.',
     };
   }
   return { allowed: true };
@@ -125,6 +163,8 @@ export function describeVolumeTamperReason(source: VolumeTamperSource, detail?: 
       return detail
         ? `Volume audio diturunkan saat ujian (${detail})`
         : 'Volume audio ujian terdeteksi dikecilkan saat ujian berlangsung';
+    case 'media_paused':
+      return 'Kanal audio pengawasan ujian dijeda/dihentikan secara paksa';
     case 'audio_context_suspended':
       return 'Keluaran audio browser dijeda atau disenyapkan saat ujian berlangsung';
   }

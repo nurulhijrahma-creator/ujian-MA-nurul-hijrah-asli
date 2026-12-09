@@ -1260,7 +1260,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         volumeAlarmActiveRef.current = true;
         setVolumeAlarmActive(true);
         setVolumeAlarmReason(evalRes.reason);
-        startLoudExamAlarm();
+        startLoudExamAlarm({ forceMaxBoost: true });
         setAlarmTriggerCount(getExamAlarmTriggerCount());
 
         if (evalRes.shouldRecordViolation && evalRes.logEntry) {
@@ -1270,17 +1270,19 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             ...cur,
             volumeViolations: evalRes.nextVolumeViolations,
             volumeMuted: true,
+            volumeTakeoverActive: true,
             violationLogs: nextLogs,
           };
           void persistSessionUpdateRef.current(updated, {
             volumeViolations: evalRes.nextVolumeViolations,
             volumeMuted: true,
+            volumeTakeoverActive: true,
             violationLogs: nextLogs,
           });
-        } else if (cur.volumeMuted !== true) {
+        } else if (cur.volumeMuted !== true || cur.volumeTakeoverActive !== true) {
           void persistSessionUpdateRef.current(
-            { ...cur, volumeMuted: true },
-            { volumeMuted: true }
+            { ...cur, volumeMuted: true, volumeTakeoverActive: true },
+            { volumeMuted: true, volumeTakeoverActive: true }
           );
         }
       },
@@ -1298,9 +1300,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     const fresh = getAudioGuardSnapshot();
     if (fresh.muted || fresh.volume < 0.99 || snapshot.muted || snapshot.volume < 0.99) {
       setVolumeAlarmReason(
-        'Audio masih terdeteksi disenyapkan atau di bawah 100%! Naikkan volume ke MAKSIMAL terlebih dahulu.'
+        'Audio masih terdeteksi disenyapkan atau di bawah 100%! Sistem terus memaksa volume ke MAKSIMAL terlebih dahulu.'
       );
-      startLoudExamAlarm();
+      startLoudExamAlarm({ forceMaxBoost: true });
       setAlarmTriggerCount(getExamAlarmTriggerCount());
       return;
     }
@@ -1313,10 +1315,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     }
 
     const cur = sessionRef.current;
-    if (cur.volumeMuted) {
+    if (cur.volumeMuted || !cur.volumeTakeoverActive) {
       await persistSessionUpdateRef.current(
-        { ...cur, volumeMuted: false },
-        { volumeMuted: false }
+        { ...cur, volumeMuted: false, volumeTakeoverActive: true },
+        { volumeMuted: false, volumeTakeoverActive: true }
       );
     }
   }, []);
@@ -2326,6 +2328,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       data-testid="exam-room-root"
       data-alarm-active={alarmActive ? 'true' : 'false'}
       data-volume-alarm={volumeAlarmActive ? 'true' : 'false'}
+      data-volume-takeover={session.status === 'Mengerjakan' ? 'active' : 'off'}
       data-volume-violations={session.volumeViolations ?? 0}
       data-alarm-count={alarmTriggerCount}
       data-fullscreen-active={isFullscreen ? 'true' : 'false'}
@@ -2492,23 +2495,24 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
             <div className="flex items-center gap-2.5 font-bold flex-1 min-w-[260px]">
               <VolumeX className="h-5 w-5 shrink-0 animate-bounce" aria-hidden="true" />
               <span>
-                ALARM VOLUME AKTIF!{' '}
+                ALARM VOLUME PAKSA MAKSIMAL AKTIF!{' '}
                 {(volumeAlarmReason || 'Volume terdeteksi dikecilkan atau disenyapkan saat ujian').replace(
                   /\.$/,
                   ''
                 )}
-                . Naikkan volume ke MAKSIMAL (100%) lalu tekan tombol pulihkan agar alarm berhenti.
-                {' '}(Tercatat {session.volumeViolations ?? 0}x)
+                . Sistem mengambil alih dan memaksa volume ke 100% ({session.volumeViolations ?? 0}x tercatat).
               </span>
             </div>
-            <button
-              type="button"
-              data-testid="restore-max-volume-btn"
-              onClick={() => void handleRestoreMaxVolume()}
-              className="rounded-lg bg-white text-rose-900 px-3.5 py-2 text-xs font-bold hover:bg-rose-50 shrink-0 shadow-sm min-h-[38px]"
-            >
-              Volume Sudah Maksimal (100%) — Matikan Alarm
-            </button>
+            {cameraLockBlocking && (
+              <button
+                type="button"
+                data-testid="restore-max-volume-btn"
+                onClick={() => void handleRestoreMaxVolume()}
+                className="rounded-lg bg-white text-rose-900 px-3.5 py-2 text-xs font-bold hover:bg-rose-50 shrink-0 shadow-sm min-h-[38px]"
+              >
+                Paksa Pulihkan ke 100% &amp; Matikan Alarm
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -3144,6 +3148,47 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               <Maximize2 className="h-4 w-4" aria-hidden="true" />
               <span>Aktifkan Layar Penuh Ujian</span>
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mandatory Volume Takeover Lock Modal */}
+      {!cameraLockBlocking && volumeAlarmActive && (
+        <div
+          data-testid="volume-takeover-modal"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="volume-takeover-title"
+          className="fixed inset-0 z-[72] flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white border-2 border-rose-600 shadow-2xl overflow-hidden text-center">
+            <div className="bg-rose-700 px-5 py-4 text-white flex flex-col items-center gap-2">
+              <div className="h-12 w-12 rounded-full bg-white/20 flex items-center justify-center">
+                <VolumeX className="h-6 w-6 animate-bounce" aria-hidden="true" />
+              </div>
+              <h2 id="volume-takeover-title" className="text-lg font-bold">
+                Kontrol Volume Diambil Alih Sistem!
+              </h2>
+            </div>
+            <div className="p-5 sm:p-6 space-y-4">
+              <p className="text-sm font-medium text-slate-700 leading-relaxed">
+                {volumeAlarmReason ??
+                  'Volume audio terdeteksi dikecilkan atau disenyapkan saat ujian berlangsung.'}
+              </p>
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-900">
+                Ujian dikunci sementara dan alarm sirine dibunyikan paksa ({session.volumeViolations ?? 0}x
+                pelanggaran volume). Pastikan volume perangkat berada pada posisi MAKSIMAL (100%).
+              </div>
+              <button
+                type="button"
+                data-testid="restore-max-volume-btn"
+                onClick={() => void handleRestoreMaxVolume()}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-rose-700 px-4 py-3 text-sm font-bold text-white hover:bg-rose-800 shadow-sm min-h-[48px]"
+              >
+                <Volume2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Paksa Pulihkan ke Volume Maksimal (100%) &amp; Lanjutkan</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

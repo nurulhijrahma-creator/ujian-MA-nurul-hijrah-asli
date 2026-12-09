@@ -196,6 +196,8 @@ export function normalizeSession(raw: Record<string, unknown>, docId: string): E
     lastReentryAttemptAt:
       raw.lastReentryAttemptAt !== undefined ? num(raw.lastReentryAttemptAt) : undefined,
     reentryLogs: normalizeReentryLogs(raw.reentryLogs),
+    volumeViolations: num(raw.volumeViolations, 0),
+    volumeMuted: typeof raw.volumeMuted === 'boolean' ? raw.volumeMuted : false,
     remoteVolumeBoost:
       raw.remoteVolumeBoost !== undefined
         ? Math.min(4, Math.max(1, num(raw.remoteVolumeBoost, 1)))

@@ -169,6 +169,8 @@ export interface ExamSession {
   reentryAttempts?: number;
   lastReentryAttemptAt?: number;
   reentryLogs?: ReentryAttemptLog[];
+  volumeViolations?: number;
+  volumeMuted?: boolean;
   remoteVolumeBoost?: number;
   remoteVolumeUpdatedAt?: number;
   remoteVolumeBy?: string;

@@ -17,6 +17,7 @@ import {
   Users,
   Video,
   Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
@@ -670,6 +671,19 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({ currentU
                             >
                               <Volume2 className="h-3 w-3 shrink-0" aria-hidden="true" />
                               <span>Vol {volPercent}%</span>
+                            </span>
+                          )}
+                          {((s.volumeViolations ?? 0) > 0 || s.volumeMuted) && (
+                            <span
+                              data-testid={`volume-violation-badge-${s.id}`}
+                              className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-900 tabular-nums"
+                            >
+                              <VolumeX className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              <span>
+                                {s.volumeMuted
+                                  ? `Volume Disenyapkan (${s.volumeViolations ?? 0}x)`
+                                  : `Alarm Volume: ${s.volumeViolations ?? 0}x`}
+                              </span>
                             </span>
                           )}
                           {warningSummary.total > 0 && (

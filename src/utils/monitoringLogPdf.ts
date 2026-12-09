@@ -13,6 +13,7 @@ export interface MonitoringLogRow {
   tabViolations: number;
   faceViolations: number;
   reentryAttempts: number;
+  volumeViolations: number;
   extraMinutes: number;
   connectionLabel: string;
   violationEntries: Array<{
@@ -88,6 +89,7 @@ export function buildMonitoringLogSummary(
     const violations = s.tabViolations || 0;
     const faceViolations = s.faceViolations || 0;
     const reentryAttempts = s.reentryAttempts || 0;
+    const volumeViolations = s.volumeViolations || 0;
     totalViolations += violations;
     totalFaceViolations += faceViolations;
     totalReentryAttempts += reentryAttempts;
@@ -95,6 +97,7 @@ export function buildMonitoringLogSummary(
       violations > 0 ||
       faceViolations > 0 ||
       reentryAttempts > 0 ||
+      volumeViolations > 0 ||
       (s.violationLogs?.length ?? 0) > 0 ||
       (s.reentryLogs?.length ?? 0) > 0
     ) {
@@ -124,6 +127,7 @@ export function buildMonitoringLogSummary(
       tabViolations: violations,
       faceViolations,
       reentryAttempts,
+      volumeViolations,
       extraMinutes: s.extraMinutes || 0,
       connectionLabel: s.connectionState === 'online' ? 'Online' : 'Lokal',
       violationEntries,
@@ -286,6 +290,7 @@ export function exportMonitoringLogsPdf(
       r.tabViolations > 0 ||
       r.faceViolations > 0 ||
       r.reentryAttempts > 0 ||
+      r.volumeViolations > 0 ||
       r.violationEntries.length > 0
   );
 
@@ -293,7 +298,7 @@ export function exportMonitoringLogsPdf(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(4, 120, 87);
-    doc.text('Seluruh peserta tertib — tidak ada pelanggaran pindah tab, wajah, atau percobaan masuk ulang.', 14, y + 4);
+    doc.text('Seluruh peserta tertib — tidak ada pelanggaran pindah tab, wajah, volume, atau percobaan masuk ulang.', 14, y + 4);
     y += 12;
   } else {
     for (const r of rowsWithLogs) {
@@ -309,7 +314,7 @@ export function exportMonitoringLogsPdf(
       doc.setFontSize(8.5);
       doc.setTextColor(153, 27, 27);
       doc.text(
-        `${r.namaSiswa} (${r.noPeserta} · ${r.kelasNama}) — Tab: ${r.tabViolations}x · Wajah: ${r.faceViolations}/50 · Masuk Ulang: ${r.reentryAttempts}x`,
+        `${r.namaSiswa} (${r.noPeserta} · ${r.kelasNama}) — Tab: ${r.tabViolations}x · Wajah: ${r.faceViolations}/50 · Vol: ${r.volumeViolations}x · Masuk Ulang: ${r.reentryAttempts}x`,
         16.5,
         y + 5
       );
@@ -318,7 +323,7 @@ export function exportMonitoringLogsPdf(
       const entries =
         r.violationEntries.length > 0
           ? r.violationEntries
-          : [{ timeText: '-', reason: `Tercatat ${r.tabViolations}x pindah tab, ${r.faceViolations}x wajah, ${r.reentryAttempts}x masuk ulang` }];
+          : [{ timeText: '-', reason: `Tercatat ${r.tabViolations}x pindah tab, ${r.faceViolations}x wajah, ${r.volumeViolations}x alarm volume, ${r.reentryAttempts}x masuk ulang` }];
 
       for (const entry of entries) {
         const lines = doc.splitTextToSize(`[${entry.timeText}] ${entry.reason}`, 174) as string[];

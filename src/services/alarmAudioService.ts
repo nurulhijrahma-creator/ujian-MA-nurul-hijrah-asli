@@ -4,6 +4,13 @@
  * dan langsung mati total otomatis saat siswa kembali ke halaman ujian.
  */
 
+import {
+  MIN_REQUIRED_MEDIA_VOLUME,
+  isHardwareVolumeLowerOrMuteKey,
+  isMediaVolumeCompromised,
+  type VolumeTamperSource,
+} from '../utils/volumeGuard';
+
 interface AudioEngineState {
   playing: boolean;
   triggerCount: number;
@@ -18,6 +25,9 @@ interface AudioEngineState {
   fallbackAudio: HTMLAudioElement | null;
   fallbackMediaConnected: boolean;
   fallbackWavUrl: string | null;
+  monitorAudio: HTMLAudioElement | null;
+  monitorWavUrl: string | null;
+  internalVolumeWrite: boolean;
 }
 
 const state: AudioEngineState = {
@@ -34,7 +44,16 @@ const state: AudioEngineState = {
   fallbackAudio: null,
   fallbackMediaConnected: false,
   fallbackWavUrl: null,
+  monitorAudio: null,
+  monitorWavUrl: null,
+  internalVolumeWrite: false,
 };
+
+export interface AudioGuardSnapshot {
+  volume: number;
+  muted: boolean;
+  audioContextState: AudioContextState | 'unsupported';
+}
 
 export function clampAlarmVolumeBoost(value: number): number {
   if (!Number.isFinite(value)) return 1.0;
@@ -152,6 +171,66 @@ function buildLoudSirenWavDataUrl(): string {
   return `data:audio/wav;base64,${btoa(binary)}`;
 }
 
+/**
+ * WAV hening super pendek untuk menjaga kanal audio browser tetap aktif dan terpantau
+ * apakah volume diturunkan atau disenyapkan selama ujian.
+ */
+function buildSilentKeepaliveWavDataUrl(): string {
+  const sampleRate = 8000;
+  const numSamples = 1600; // 0.2s silent loop
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  let binary = '';
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
+
+function attachHiddenAudioElement(audio: HTMLAudioElement, testId: string): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  if (audio.parentNode) return;
+  audio.setAttribute('data-testid', testId);
+  audio.setAttribute('aria-hidden', 'true');
+  audio.style.display = 'none';
+  document.body.appendChild(audio);
+}
+
+function writeElementMaxVolume(el: HTMLAudioElement | null): void {
+  if (!el) return;
+  state.internalVolumeWrite = true;
+  try {
+    el.muted = false;
+    el.volume = 1.0;
+  } finally {
+    queueMicrotask(() => {
+      state.internalVolumeWrite = false;
+    });
+  }
+}
+
 function ensureFallbackAudioElement(): HTMLAudioElement | null {
   if (typeof Audio === 'undefined') return null;
   if (!state.fallbackAudio) {
@@ -160,8 +239,9 @@ function ensureFallbackAudioElement(): HTMLAudioElement | null {
     }
     const audio = new Audio(state.fallbackWavUrl);
     audio.loop = true;
-    audio.volume = 1.0;
     audio.preload = 'auto';
+    writeElementMaxVolume(audio);
+    attachHiddenAudioElement(audio, 'cbt-alarm-fallback-audio');
     state.fallbackAudio = audio;
   }
   if (state.audioCtx && state.masterGain && !state.fallbackMediaConnected) {
@@ -176,6 +256,230 @@ function ensureFallbackAudioElement(): HTMLAudioElement | null {
   return state.fallbackAudio;
 }
 
+function ensureMonitorAudioElement(): HTMLAudioElement | null {
+  if (typeof Audio === 'undefined') return null;
+  if (!state.monitorAudio) {
+    if (!state.monitorWavUrl) {
+      state.monitorWavUrl = buildSilentKeepaliveWavDataUrl();
+    }
+    const audio = new Audio(state.monitorWavUrl);
+    audio.loop = true;
+    audio.preload = 'auto';
+    writeElementMaxVolume(audio);
+    attachHiddenAudioElement(audio, 'cbt-guarded-monitor-audio');
+    state.monitorAudio = audio;
+  }
+  return state.monitorAudio;
+}
+
+export function getAudioGuardSnapshot(): AudioGuardSnapshot {
+  const monitor = ensureMonitorAudioElement();
+  const fallback = ensureFallbackAudioElement();
+  const volumes = [monitor?.volume, fallback?.volume].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v)
+  );
+  const volume = volumes.length > 0 ? Math.min(...volumes) : 1.0;
+  const muted = Boolean(monitor?.muted || fallback?.muted);
+  return {
+    volume,
+    muted,
+    audioContextState: state.audioCtx ? state.audioCtx.state : 'unsupported',
+  };
+}
+
+export function enforceMaxExamVolume(): AudioGuardSnapshot {
+  const ctx = ensureAudioContext();
+  if (ctx && ctx.state === 'suspended') {
+    void ctx.resume().catch(() => {});
+  }
+  writeElementMaxVolume(ensureMonitorAudioElement());
+  writeElementMaxVolume(ensureFallbackAudioElement());
+  return getAudioGuardSnapshot();
+}
+
+/**
+ * Memainkan nada kalibrasi volume maksimal (100%) sebelum siswa masuk ruang ujian.
+ */
+export async function playMaxVolumeVerificationChime(): Promise<AudioGuardSnapshot> {
+  const ctx = ensureAudioContext();
+  if (ctx && ctx.state === 'suspended') {
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise<void>((resolve) => setTimeout(resolve, 600)),
+      ]);
+    } catch {
+      // ignore resume errors in restricted headless environments
+    }
+  }
+
+  const monitor = ensureMonitorAudioElement();
+  const fallback = ensureFallbackAudioElement();
+  writeElementMaxVolume(monitor);
+  writeElementMaxVolume(fallback);
+  if (monitor) {
+    void monitor.play().catch(() => {});
+  }
+
+  if (ctx && state.masterGain) {
+    try {
+      state.masterGain.gain.setValueAtTime(state.volumeBoost, ctx.currentTime);
+      const now = ctx.currentTime;
+      const playChimeNote = (freq: number, startOffset: number, duration: number) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + startOffset);
+        gain.gain.setValueAtTime(0.001, now + startOffset);
+        gain.gain.exponentialRampToValueAtTime(0.65, now + startOffset + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + duration);
+        osc.connect(gain);
+        gain.connect(state.compressor ?? state.masterGain!);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + duration + 0.02);
+      };
+      playChimeNote(880, 0, 0.14);
+      playChimeNote(1174.66, 0.15, 0.22);
+    } catch {
+      // ignore WebAudio errors
+    }
+  }
+
+  return getAudioGuardSnapshot();
+}
+
+export interface VolumeTamperEvent {
+  source: VolumeTamperSource;
+  detail?: string;
+}
+
+export function startVolumeTamperMonitor(
+  onTamper: (event: VolumeTamperEvent) => void,
+  options?: { autoRestoreMedia?: boolean; monitorContextSuspension?: boolean }
+): () => void {
+  const autoRestoreMedia = options?.autoRestoreMedia ?? true;
+  const monitorContextSuspension = options?.monitorContextSuspension ?? true;
+
+  const monitor = ensureMonitorAudioElement();
+  const fallback = ensureFallbackAudioElement();
+  if (monitor) {
+    void monitor.play().catch(() => {});
+  }
+
+  let observedRunningContext = state.audioCtx?.state === 'running';
+
+  const checkMediaElements = () => {
+    for (const el of [monitor, fallback]) {
+      if (!el) continue;
+      if (el.muted) {
+        if (autoRestoreMedia) writeElementMaxVolume(el);
+        onTamper({ source: 'media_muted' });
+        return true;
+      }
+      if (!Number.isFinite(el.volume) || el.volume < MIN_REQUIRED_MEDIA_VOLUME) {
+        const pct = `${Math.round(Math.max(0, el.volume) * 100)}%`;
+        if (autoRestoreMedia) writeElementMaxVolume(el);
+        onTamper({ source: 'media_volume_lowered', detail: pct });
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const handleVolumeChange = (e: Event) => {
+    if (state.internalVolumeWrite) return;
+    const el = e.currentTarget as HTMLAudioElement | null;
+    if (!el) return;
+    if (el.muted) {
+      if (autoRestoreMedia) writeElementMaxVolume(el);
+      onTamper({ source: 'media_muted' });
+      return;
+    }
+    if (!Number.isFinite(el.volume) || el.volume < MIN_REQUIRED_MEDIA_VOLUME) {
+      const pct = `${Math.round(Math.max(0, el.volume) * 100)}%`;
+      if (autoRestoreMedia) writeElementMaxVolume(el);
+      onTamper({ source: 'media_volume_lowered', detail: pct });
+    }
+  };
+
+  const handleHardwareKey = (e: KeyboardEvent) => {
+    if (!isHardwareVolumeLowerOrMuteKey(e.key, e.code)) return;
+    onTamper({
+      source: 'hardware_key',
+      detail: e.key || e.code,
+    });
+  };
+
+  const handleContextStateChange = () => {
+    const ctx = state.audioCtx;
+    if (!ctx) return;
+    if (ctx.state === 'running') {
+      observedRunningContext = true;
+      return;
+    }
+    if (
+      monitorContextSuspension &&
+      observedRunningContext &&
+      ctx.state !== 'closed' &&
+      (typeof document === 'undefined' || !document.hidden)
+    ) {
+      void ctx.resume().catch(() => {});
+      onTamper({ source: 'audio_context_suspended' });
+    }
+  };
+
+  monitor?.addEventListener('volumechange', handleVolumeChange);
+  fallback?.addEventListener('volumechange', handleVolumeChange);
+  state.audioCtx?.addEventListener('statechange', handleContextStateChange);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleHardwareKey, true);
+    window.addEventListener('keyup', handleHardwareKey, true);
+  }
+
+  const pollTimer = setInterval(() => {
+    const ctx = state.audioCtx;
+    if (ctx) {
+      if (ctx.state === 'running') {
+        observedRunningContext = true;
+      } else if (
+        monitorContextSuspension &&
+        observedRunningContext &&
+        ctx.state !== 'closed' &&
+        (typeof document === 'undefined' || !document.hidden) &&
+        isMediaVolumeCompromised({
+          volume: 1.0,
+          muted: false,
+          audioContextState: ctx.state,
+          requireRunningContext: true,
+        })
+      ) {
+        void ctx.resume().catch(() => {});
+        onTamper({ source: 'audio_context_suspended' });
+        return;
+      }
+    }
+    checkMediaElements();
+  }, 700);
+
+  return () => {
+    clearInterval(pollTimer);
+    monitor?.removeEventListener('volumechange', handleVolumeChange);
+    fallback?.removeEventListener('volumechange', handleVolumeChange);
+    state.audioCtx?.removeEventListener('statechange', handleContextStateChange);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', handleHardwareKey, true);
+      window.removeEventListener('keyup', handleHardwareKey, true);
+    }
+    if (monitor && !state.playing) {
+      try {
+        monitor.pause();
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
+
 /**
  * Membuka kunci (unlock) audio browser pada interaksi pengguna (klik tombol Masuk/soal)
  * agar sirine langsung bisa berbunyi keras saat aplikasi kehilangan fokus.
@@ -186,10 +490,13 @@ export function unlockExamAlarmAudio(): void {
     void ctx.resume().catch(() => {});
   }
   const el = ensureFallbackAudioElement();
+  writeElementMaxVolume(el);
   if (el && !state.playing) {
     // Prepare element without making sound during normal usage
     el.load();
   }
+  const monitor = ensureMonitorAudioElement();
+  writeElementMaxVolume(monitor);
 }
 
 function stopOscillatorsOnly(): void {
@@ -230,6 +537,9 @@ function stopOscillatorsOnly(): void {
  * Aman dipanggil berkali-kali; tidak menumpuk osilator jika sudah menyala.
  */
 export function startLoudExamAlarm(): void {
+  const el = ensureFallbackAudioElement();
+  writeElementMaxVolume(el);
+
   if (state.playing) return;
   state.playing = true;
   state.triggerCount += 1;
@@ -275,9 +585,8 @@ export function startLoudExamAlarm(): void {
     }, 220);
   }
 
-  const el = ensureFallbackAudioElement();
   if (el) {
-    el.volume = 1.0;
+    writeElementMaxVolume(el);
     el.currentTime = 0;
     void el.play().catch(() => {});
   }

@@ -18,17 +18,22 @@ import {
   Star,
   VideoOff,
   Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import { useCbtStore } from '../../services/cbtStore';
 import {
+  enforceMaxExamVolume,
+  getAudioGuardSnapshot,
   getExamAlarmTriggerCount,
   playFaceWarningBeep,
+  playMaxVolumeVerificationChime,
   playProctorWarningChime,
   playVolumeBoostAlertBeep,
   setExamAudioVolumeBoost,
   startLoudExamAlarm,
+  startVolumeTamperMonitor,
   stopLoudExamAlarm,
   unlockExamAlarmAudio,
 } from '../../services/alarmAudioService';
@@ -53,6 +58,7 @@ import {
   isMediaStreamActive,
   saveActiveExamLock,
 } from '../../utils/examSecurity';
+import { evaluateVolumeTamperEvent } from '../../utils/volumeGuard';
 import {
   acknowledgeProctorWarnings,
   areProctorWarningsEqual,
@@ -160,8 +166,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const [fullscreenBlockedByBrowser, setFullscreenBlockedByBrowser] = useState(false);
   const [fullscreenErrorMsg, setFullscreenErrorMsg] = useState<string | null>(null);
   const [refreshingBank, setRefreshingBank] = useState(false);
-  const [alarmActive, setAlarmActive] = useState(false);
+  const [tabAlarmActive, setTabAlarmActive] = useState(false);
+  const [volumeAlarmActive, setVolumeAlarmActive] = useState(false);
+  const [volumeAlarmReason, setVolumeAlarmReason] = useState<string | null>(null);
   const [alarmTriggerCount, setAlarmTriggerCount] = useState(0);
+  const alarmActive = tabAlarmActive || volumeAlarmActive;
   const [resetByProctorMsg, setResetByProctorMsg] = useState<string | null>(null);
   const [submissionSyncState, setSubmissionSyncState] = useState<
     'idle' | 'saving' | 'synced' | 'queued'
@@ -190,6 +199,9 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   const faceCheckInFlightRef = useRef(false);
   const lastVolumeBoostRef = useRef(initialSession.remoteVolumeBoost ?? 1.0);
   const lastVolumeUpdatedAtRef = useRef(initialSession.remoteVolumeUpdatedAt ?? 0);
+  const tabAlarmActiveRef = useRef(false);
+  const volumeAlarmActiveRef = useRef(false);
+  const lastVolumeViolationAtRef = useRef(0);
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const finishedOnceRef = useRef(false);
@@ -335,7 +347,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   useEffect(() => {
     if (session.status !== 'Mengerjakan' || resetByProctorMsg) {
       stopLoudExamAlarm();
-      setAlarmActive(false);
+      tabAlarmActiveRef.current = false;
+      volumeAlarmActiveRef.current = false;
+      setTabAlarmActive(false);
+      setVolumeAlarmActive(false);
+      setVolumeAlarmReason(null);
       if (typeof document !== 'undefined' && document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
@@ -399,7 +415,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       }
       pendingAnswerPatchRef.current = null;
       stopLoudExamAlarm();
-      setAlarmActive(false);
+      tabAlarmActiveRef.current = false;
+      volumeAlarmActiveRef.current = false;
+      setTabAlarmActive(false);
+      setVolumeAlarmActive(false);
+      setVolumeAlarmReason(null);
       saveActiveExamLock(null);
       setSubmissionSyncState('saving');
 
@@ -1180,7 +1200,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     if (session.status !== 'Mengerjakan') {
       stopLoudExamAlarm();
       setExamAudioVolumeBoost(1.0);
-      setAlarmActive(false);
+      tabAlarmActiveRef.current = false;
+      volumeAlarmActiveRef.current = false;
+      setTabAlarmActive(false);
+      setVolumeAlarmActive(false);
+      setVolumeAlarmReason(null);
       return;
     }
     const warmAudio = () => unlockExamAlarmAudio();
@@ -1213,6 +1237,89 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     session.remoteVolumeUpdatedAt,
     session.status,
   ]);
+
+  // Continuous monitor for volume lowering / muting during exam
+  useEffect(() => {
+    if (session.status !== 'Mengerjakan' || resetByProctorMsg) return;
+    enforceMaxExamVolume();
+
+    const stopMonitor = startVolumeTamperMonitor(
+      ({ source, detail }) => {
+        if (finishedOnceRef.current || sessionRef.current.status !== 'Mengerjakan') return;
+        const cur = sessionRef.current;
+        const evalRes = evaluateVolumeTamperEvent({
+          examStatus: cur.status,
+          source,
+          detail,
+          currentVolumeViolations: cur.volumeViolations ?? 0,
+          lastRecordedAt: lastVolumeViolationAtRef.current,
+          now: Date.now(),
+        });
+        if (!evalRes.shouldTriggerAlarm) return;
+
+        volumeAlarmActiveRef.current = true;
+        setVolumeAlarmActive(true);
+        setVolumeAlarmReason(evalRes.reason);
+        startLoudExamAlarm();
+        setAlarmTriggerCount(getExamAlarmTriggerCount());
+
+        if (evalRes.shouldRecordViolation && evalRes.logEntry) {
+          lastVolumeViolationAtRef.current = evalRes.nextLastRecordedAt;
+          const nextLogs = [...cur.violationLogs, evalRes.logEntry];
+          const updated: ExamSession = {
+            ...cur,
+            volumeViolations: evalRes.nextVolumeViolations,
+            volumeMuted: true,
+            violationLogs: nextLogs,
+          };
+          void persistSessionUpdateRef.current(updated, {
+            volumeViolations: evalRes.nextVolumeViolations,
+            volumeMuted: true,
+            violationLogs: nextLogs,
+          });
+        } else if (cur.volumeMuted !== true) {
+          void persistSessionUpdateRef.current(
+            { ...cur, volumeMuted: true },
+            { volumeMuted: true }
+          );
+        }
+      },
+      { autoRestoreMedia: true, monitorContextSuspension: true }
+    );
+
+    return () => {
+      stopMonitor();
+    };
+  }, [resetByProctorMsg, session.status]);
+
+  const handleRestoreMaxVolume = useCallback(async () => {
+    enforceMaxExamVolume();
+    const snapshot = await playMaxVolumeVerificationChime();
+    const fresh = getAudioGuardSnapshot();
+    if (fresh.muted || fresh.volume < 0.99 || snapshot.muted || snapshot.volume < 0.99) {
+      setVolumeAlarmReason(
+        'Audio masih terdeteksi disenyapkan atau di bawah 100%! Naikkan volume ke MAKSIMAL terlebih dahulu.'
+      );
+      startLoudExamAlarm();
+      setAlarmTriggerCount(getExamAlarmTriggerCount());
+      return;
+    }
+
+    volumeAlarmActiveRef.current = false;
+    setVolumeAlarmActive(false);
+    setVolumeAlarmReason(null);
+    if (!tabAlarmActiveRef.current) {
+      stopLoudExamAlarm();
+    }
+
+    const cur = sessionRef.current;
+    if (cur.volumeMuted) {
+      await persistSessionUpdateRef.current(
+        { ...cur, volumeMuted: false },
+        { volumeMuted: false }
+      );
+    }
+  }, []);
 
   // Keep mobile PIP video synced once cameraReady flips true
   useEffect(() => {
@@ -1456,7 +1563,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       const remainingDispensasi = Math.max(0, limit - nextViolations);
       if (shouldAutoSubmitForViolation(nextViolations, liveSchedule.batasPelanggaranTab)) {
         stopLoudExamAlarm();
-        setAlarmActive(false);
+        tabAlarmActiveRef.current = false;
+        volumeAlarmActiveRef.current = false;
+        setTabAlarmActive(false);
+        setVolumeAlarmActive(false);
+        setVolumeAlarmReason(null);
         setViolationWarning(
           `Pelanggaran ke-${nextViolations} melebihi batas dispensasi (${limit}x). Jawaban Anda otomatis dikumpulkan.`
         );
@@ -1558,8 +1669,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
   useEffect(() => {
     if (session.status !== 'Mengerjakan' || resetByProctorMsg) {
       wasAwayRef.current = false;
-      stopLoudExamAlarm();
-      setAlarmActive(false);
+      tabAlarmActiveRef.current = false;
+      setTabAlarmActive(false);
+      if (!volumeAlarmActiveRef.current) {
+        stopLoudExamAlarm();
+      }
       return;
     }
 
@@ -1582,15 +1696,19 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       wasAwayRef.current = transition.nextWasAway;
 
       if (transition.shouldAlarm) {
+        tabAlarmActiveRef.current = true;
+        setTabAlarmActive(true);
         startLoudExamAlarm();
-        setAlarmActive(true);
         setAlarmTriggerCount(getExamAlarmTriggerCount());
         if (transition.shouldRecordViolation && transition.leaveReason) {
           recordViolation(transition.leaveReason);
         }
       } else {
-        stopLoudExamAlarm();
-        setAlarmActive(false);
+        tabAlarmActiveRef.current = false;
+        setTabAlarmActive(false);
+        if (!volumeAlarmActiveRef.current) {
+          stopLoudExamAlarm();
+        }
       }
     };
 
@@ -1627,7 +1745,10 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
       window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('pagehide', handlePageHide);
       document.removeEventListener('fullscreenchange', handleFsChange);
-      stopLoudExamAlarm();
+      tabAlarmActiveRef.current = false;
+      if (!volumeAlarmActiveRef.current) {
+        stopLoudExamAlarm();
+      }
     };
   }, [recordViolation, resetByProctorMsg, session.status]);
 
@@ -1644,8 +1765,11 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         // Clear any pending fullscreen-exit alarm state upon restore
         if (!document.hidden && document.hasFocus()) {
           wasAwayRef.current = false;
-          stopLoudExamAlarm();
-          setAlarmActive(false);
+          tabAlarmActiveRef.current = false;
+          setTabAlarmActive(false);
+          if (!volumeAlarmActiveRef.current) {
+            stopLoudExamAlarm();
+          }
         }
       }
     } catch {
@@ -2201,6 +2325,8 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
     <div
       data-testid="exam-room-root"
       data-alarm-active={alarmActive ? 'true' : 'false'}
+      data-volume-alarm={volumeAlarmActive ? 'true' : 'false'}
+      data-volume-violations={session.volumeViolations ?? 0}
       data-alarm-count={alarmTriggerCount}
       data-fullscreen-active={isFullscreen ? 'true' : 'false'}
       data-camera-ready={cameraReady ? 'true' : 'false'}
@@ -2327,7 +2453,7 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
         )}
       </header>
 
-      {alarmActive && (
+      {tabAlarmActive && (
         <div
           data-testid="exam-alarm-banner"
           role="alert"
@@ -2352,6 +2478,38 @@ export const ExamRoomPage: React.FC<ExamRoomPageProps> = ({
               Aktifkan Layar Penuh Kembali
             </button>
           )}
+        </div>
+      )}
+
+      {volumeAlarmActive && (
+        <div
+          data-testid="volume-alarm-banner"
+          role="alert"
+          aria-live="assertive"
+          className="bg-rose-800 text-white border-b-2 border-rose-950 px-3 sm:px-6 py-3 text-xs sm:text-sm shadow-md"
+        >
+          <div className="mx-auto max-w-7xl flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 font-bold flex-1 min-w-[260px]">
+              <VolumeX className="h-5 w-5 shrink-0 animate-bounce" aria-hidden="true" />
+              <span>
+                ALARM VOLUME AKTIF!{' '}
+                {(volumeAlarmReason || 'Volume terdeteksi dikecilkan atau disenyapkan saat ujian').replace(
+                  /\.$/,
+                  ''
+                )}
+                . Naikkan volume ke MAKSIMAL (100%) lalu tekan tombol pulihkan agar alarm berhenti.
+                {' '}(Tercatat {session.volumeViolations ?? 0}x)
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="restore-max-volume-btn"
+              onClick={() => void handleRestoreMaxVolume()}
+              className="rounded-lg bg-white text-rose-900 px-3.5 py-2 text-xs font-bold hover:bg-rose-50 shrink-0 shadow-sm min-h-[38px]"
+            >
+              Volume Sudah Maksimal (100%) — Matikan Alarm
+            </button>
+          </div>
         </div>
       )}
 
